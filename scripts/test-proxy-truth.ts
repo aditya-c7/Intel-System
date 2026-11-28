@@ -22,6 +22,13 @@ import {
   type ProxyDetails,
   type ProxyDetailsInput,
 } from '../src/lib/proxyTruth';
+import {
+  NET_FLAG_BAD_IP,
+  NET_FLAG_DATACENTER,
+  NET_FLAG_PROXY,
+  NET_FLAG_TOR,
+  NET_FLAG_VPN,
+} from '../src/lib/networkTruth';
 
 /* -------------------------------------------------------------------------- */
 /* Reporting                                                                   */
@@ -250,6 +257,110 @@ function run(): void {
       issues = proxyDetailsParityIssue(hostileInput(), resolveProxyDetails({}));
     });
     assert.ok(Array.isArray(issues));
+  });
+
+  section('F. Additive CIDR network flags (netIntelTable promotion)');
+
+  check('F1', 'DATACENTER flag alone => proxy:true, data_center, high (datacenter_result analog)', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_DATACENTER });
+    assert.equal(verdict.proxy, true);
+    assert.equal(verdict.proxy_type, 'data_center');
+    assert.equal(verdict.confidence, 'high');
+    assert.equal(verdict.network_flags, NET_FLAG_DATACENTER);
+    assert.equal(verdict.tor_exit, false);
+    assert.equal(verdict.blocklisted, false);
+    assert.ok(verdict.reason.includes('CIDR table DATACENTER flag'), verdict.reason);
+  });
+
+  check('F2', 'DATACENTER flag + verifiedGoodBot is suppressed like datacenterResult', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_DATACENTER, verifiedGoodBot: true });
+    assert.equal(verdict.proxy, false);
+    assert.equal(verdict.proxy_type, null);
+    assert.ok(verdict.reason.includes('suppressed by verified good-bot exemption'), verdict.reason);
+  });
+
+  check('F3', 'TOR flag alone => proxy:true, tor_exit:true, proxy_type:null, high', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_TOR });
+    assert.equal(verdict.proxy, true);
+    assert.equal(verdict.tor_exit, true);
+    assert.equal(verdict.proxy_type, null);
+    assert.equal(verdict.confidence, 'high');
+    assert.ok(verdict.reason.includes('tor exit node'), verdict.reason);
+  });
+
+  check('F4', 'VPN flag alone behaves like vpn:true (proxy:true, type null, medium)', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_VPN });
+    assert.equal(verdict.proxy, true);
+    assert.equal(verdict.proxy_type, null);
+    assert.equal(verdict.confidence, 'medium');
+    assert.ok(verdict.reason.includes('CIDR table VPN flag'), verdict.reason);
+  });
+
+  check('F5', 'BAD_IP flag alone is blocklist evidence only: proxy stays false', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_BAD_IP });
+    assert.equal(verdict.proxy, false);
+    assert.equal(verdict.proxy_type, null);
+    assert.equal(verdict.blocklisted, true);
+    assert.equal(verdict.confidence, 'low');
+    assert.ok(verdict.reason.includes('blocklist evidence'), verdict.reason);
+  });
+
+  check('F6', 'no CIDR bit ever produces a residential label (strict guardrail)', () => {
+    for (const bit of [NET_FLAG_VPN, NET_FLAG_DATACENTER, NET_FLAG_PROXY, NET_FLAG_TOR, NET_FLAG_BAD_IP, 31]) {
+      const verdict = resolveProxyDetails({ networkFlags: bit });
+      assert.notEqual(
+        verdict.proxy_type,
+        'residential',
+        `flag ${bit} must never claim residential`
+      );
+    }
+  });
+
+  check('F7', 'DATACENTER flag beats residential evidence and the audit trail says so', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_DATACENTER, knownProxyPrefix: true });
+    assert.equal(verdict.proxy_type, 'data_center');
+    assert.ok(verdict.reason.includes('data_center takes precedence'), verdict.reason);
+  });
+
+  check('F8', 'TOR + DATACENTER flags: data_center label, tor evidence still audited', () => {
+    const verdict = resolveProxyDetails({ networkFlags: NET_FLAG_DATACENTER | NET_FLAG_TOR });
+    assert.equal(verdict.proxy_type, 'data_center');
+    assert.equal(verdict.tor_exit, true);
+    assert.ok(verdict.reason.includes('TOR flag also present'), verdict.reason);
+  });
+
+  check('F9', 'malformed flags degrade to no evidence (same verdict as absent)', () => {
+    for (const junk of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, '3', true, {}]) {
+      const verdict = resolveProxyDetails({ networkFlags: junk as unknown as number });
+      assert.equal(verdict.proxy, false, `junk=${String(junk)}`);
+      assert.equal(verdict.network_flags, 0);
+      assert.equal(verdict.tor_exit, false);
+      assert.equal(verdict.blocklisted, false);
+      assert.equal(verdict.proxy_type, null);
+      assert.equal(verdict.confidence, 'low');
+    }
+  });
+
+  check('F10', 'flags add evidence without erasing the provider path', () => {
+    const providerOnly = resolveProxyDetails({ datacenterResult: true });
+    const both = resolveProxyDetails({ datacenterResult: true, networkFlags: NET_FLAG_DATACENTER });
+    assert.equal(both.proxy_type, 'data_center');
+    assert.ok(providerOnly.reason.includes('datacenterResult=true'));
+    assert.ok(both.reason.includes('datacenterResult=true'));
+    assert.ok(both.reason.includes('CIDR table DATACENTER flag'));
+  });
+
+  check('F11', 'totality preserved: hostile networkFlags getter never throws', () => {
+    let verdict: ProxyDetails | undefined;
+    assert.doesNotThrow(() => {
+      verdict = resolveProxyDetails({
+        get networkFlags(): number {
+          throw new Error('hostile getter');
+        },
+      } as unknown as ProxyDetailsInput);
+    });
+    assert.equal(verdict?.proxy, false);
+    assert.equal(verdict?.network_flags, 0);
   });
 }
 

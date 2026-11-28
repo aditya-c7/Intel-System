@@ -15,6 +15,10 @@
  *  5. mobile user-agent claim + a desktop WebGL renderer (NVIDIA / Radeon / Intel / Apple M*)
  *  6. anti-detect browsers: `matchMedia('(device-width: Wpx)')` disagreeing with `screen.width`,
  *     or a replaced `Navigator.prototype` getter, or a UA that differs from the HTTP header
+ *  7. S08 locale-getter lies: a non-native getter over `navigator.languages` /
+ *     `navigator.language` or a replaced `Intl.DateTimeFormat.prototype.resolvedOptions`
+ *     is a scored tampering lie, documented per surface as observed/expected/method
+ *     (`tampering_details.getter_lies`), with the same privacy-hardened gating as rule 6b
  *
  * Hard evidence only: a genuine iPadOS 13+ device reports `MacIntel` **with** real touch
  * points and is never flagged, and desktop browsers never trigger a mobile rule.
@@ -102,6 +106,27 @@ export interface TamperingDetails {
   gpu_answer_unreliable?: boolean;
   /** ADDITIVE (T9/T11): the observed canvas read-noise signal, when supplied by the caller. */
   canvas_noise?: boolean;
+  /**
+   * S08 — ADDITIVE locale-getter tampering lies, one entry per decorated surface
+   * (`navigator.languages`, `navigator.language`,
+   * `Intl.DateTimeFormat.prototype.resolvedOptions`). Each entry documents the lie in the
+   * observed/expected/method shape; the same content is mirrored into `reasons`. Empty
+   * when the surfaces are native or the runtime is privacy-hardened (the getter wrapper
+   * gating follows rule 6b exactly).
+   */
+  getter_lies?: GetterLieEntry[];
+}
+
+/** S08 — one non-native locale-surface getter, documented as a tampering lie entry. */
+export interface GetterLieEntry {
+  /** The decorated surface, e.g. 'navigator.languages'. */
+  surface: string;
+  /** What a genuine engine exposes, e.g. '"[native code]" (native accessor)'. */
+  expected: string;
+  /** The observed non-native source (whitespace-flattened, quoted, truncated to 80 chars). */
+  observed: string;
+  /** How the observation was made, e.g. 'Object.getOwnPropertyDescriptor + Function.prototype.toString'. */
+  method: string;
 }
 
 /** Provenance of the published tampering score. It is always rule-derived, never ML. */
@@ -678,7 +703,10 @@ function hookedNavigatorGetters(): string[] {
     ];
     for (const target of touched) {
       if (!target) continue;
-      for (const property of ['userAgent', 'platform', 'webdriver']) {
+      // S08 — the locale surfaces are part of the same getter-tamper scan: a real engine
+      // ships `languages` / `language` as native accessors, so a decorated descriptor is
+      // evidence in exactly the same way as `userAgent` / `platform`.
+      for (const property of ['userAgent', 'platform', 'webdriver', 'languages', 'language']) {
         const descriptor = Object.getOwnPropertyDescriptor(target, property);
         if (!descriptor) continue;
         // An own data property on the navigator instance is an explicit spoof: real browsers
@@ -702,6 +730,111 @@ function hookedNavigatorGetters(): string[] {
     // Ignore hostile proxies.
   }
   return hooked;
+}
+
+/**
+ * S08 — non-native getters on the locale surfaces. `navigator.languages`,
+ * `navigator.language` and `Intl.DateTimeFormat.prototype.resolvedOptions` are shipped as
+ * NATIVE accessors/functions by every real engine; a JS getter injected over them (an
+ * anti-detect template faking the accepted-languages list) is a tampering lie. Unlike the
+ * generic getter scan above, only a decorated ACCESSOR (or a replaced
+ * `resolvedOptions` function with a non-native toString) counts here — a plain own data
+ * property is the Node/test-stub shape, not the browser spoof vector. Total and
+ * never-throwing; each entry carries the observed/expected/method lie shape.
+ */
+function hookedLocaleGetterLies(): GetterLieEntry[] {
+  const lies: GetterLieEntry[] = [];
+  const expected = '"[native code]" (native accessor)';
+  const method = 'Object.getOwnPropertyDescriptor + Function.prototype.toString';
+  const clip = (source: string): string => {
+    const flat = source.replace(/\s+/g, ' ').trim();
+    return `"${flat.length > 80 ? `${flat.slice(0, 77)}...` : flat}"`;
+  };
+  const nonNativeSource = (target: object | undefined, property: string): string | null => {
+    if (!target) return null;
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(target, property);
+      if (!descriptor || typeof descriptor.get !== 'function') return null;
+      const source = Function.prototype.toString.call(descriptor.get);
+      return /\[native code\]/.test(source) ? null : source;
+    } catch {
+      // A getter whose own source cannot be read is as decorated as one that is readable
+      // (mirrors the generic scan's throwing-getter handling).
+      return '<unreadable getter source>';
+    }
+  };
+  try {
+    if (typeof navigator !== 'undefined') {
+      // Realm guard: the locale rule is a scored tampering verdict, so unlike rule 6b it
+      // must never fire outside a genuine browser realm (Node's built-in navigator /
+      // Navigator polyfill implements `languages`/`language` as plain JavaScript getters,
+      // which a toString check cannot tell apart from a spoof). The prototype leg is
+      // additionally consulted only when the checked navigator actually inherits from
+      // Navigator.prototype; a replaced navigator instance is still covered by the
+      // instance leg below.
+      if (typeof window === 'undefined') return lies;
+      let prototypeUsable = false;
+      try {
+        prototypeUsable =
+          typeof Navigator !== 'undefined' &&
+          !!Navigator.prototype &&
+          Navigator.prototype.isPrototypeOf(navigator as object);
+      } catch {
+        prototypeUsable = false;
+      }
+      const targets: (object | undefined)[] = [
+        prototypeUsable ? (typeof Navigator !== 'undefined' ? Navigator.prototype : undefined) : undefined,
+        navigator,
+      ];
+      for (const property of ['languages', 'language']) {
+        for (const target of targets) {
+          const source = nonNativeSource(target, property);
+          if (source !== null) {
+            lies.push({
+              surface: `navigator.${property}`,
+              expected,
+              observed: clip(source),
+              method,
+            });
+            break;
+          }
+        }
+      }
+    }
+  } catch {
+    // Hostile navigator proxies abstain.
+  }
+  try {
+    const descriptor =
+      typeof Intl !== 'undefined' && Intl?.DateTimeFormat?.prototype
+        ? Object.getOwnPropertyDescriptor(Intl.DateTimeFormat.prototype, 'resolvedOptions')
+        : undefined;
+    const fn = descriptor?.value;
+    if (typeof fn === 'function') {
+      let source = '';
+      try {
+        source = Function.prototype.toString.call(fn);
+      } catch {
+        source = '<unreadable function source>';
+      }
+      if (!/\[native code\]/.test(source)) {
+        lies.push({
+          surface: 'Intl.DateTimeFormat.prototype.resolvedOptions',
+          expected,
+          observed: clip(source),
+          method,
+        });
+      }
+    }
+  } catch {
+    // A hostile Intl realm abstains.
+  }
+  return lies;
+}
+
+/** One-line reason rendering of a locale getter lie (the file's reason-string shape). */
+function formatGetterLie(lie: GetterLieEntry): string {
+  return `${lie.surface} getter decorated: expected ${lie.expected}, observed ${lie.observed} (method: ${lie.method})`;
 }
 
 /**
@@ -889,6 +1022,21 @@ export function detectBrowserTampering(input: TamperingInput = {}): TamperingAss
     reasons.push(
       `Navigator getter decorated by a non-native wrapper (${hookedGetters.join(', ')}) — value verified independently`
     );
+  }
+
+  // 6c. S08 — a non-native getter on a locale surface (navigator.languages /
+  //     navigator.language / Intl.DateTimeFormat.prototype.resolvedOptions) is a scored
+  //     tampering LIE: real engines ship these as native accessors, and the only legitimate
+  //     re-writer is an intentional privacy defence (gated exactly like rule 6b above — a
+  //     privacy-hardened runtime is exempt, an engine-contradicted one is not). Each lie is
+  //     documented with its observed source, the expected native form and the detection
+  //     method. It is tampering evidence, never an anti-detect/bot verdict on its own.
+  const getterLies = privacyHardened ? [] : hookedLocaleGetterLies();
+  if (getterLies.length > 0) {
+    anomalyPoints += 45;
+    for (const lie of getterLies) {
+      reasons.push(formatGetterLie(lie));
+    }
   }
 
   // 7. A docked DevTools window reserves a large slice of the outer viewport. Chrome and
@@ -1087,6 +1235,7 @@ export function detectBrowserTampering(input: TamperingInput = {}): TamperingAss
       tampering_lies,
       gpu_answer_unreliable: gpuUnreliable,
       canvas_noise: canvasNoise,
+      getter_lies: getterLies,
     },
     tampering_lies,
     tampering_lies_rating,

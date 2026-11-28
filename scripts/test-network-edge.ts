@@ -6,8 +6,10 @@
  * Covers the JA4H-style header digest (determinism, order sensitivity, duplicate
  * counting, non-reversibility, hostile input), the edge-derived TLS-lite vector
  * (labelling, additive normalization, no fabricated values), and the combined
- * network-layer hash (explicit 'unavailable', partial availability, determinism).
+ * network-layer hash (explicit 'unavailable', partial availability, determinism), and
+ * the Worker's additive netFlags / netFlagsSources seal fields (structure check).
  */
+import { readFileSync } from 'node:fs';
 import {
   EDGE_TLS_LABEL,
   TLS_FIELDS,
@@ -393,6 +395,66 @@ check(
 check(
   'over-long hostile provider strings fail closed',
   buildNetworkTruthShadow({ proxyDetails: { provider: 'x'.repeat(500) } }) === undefined
+);
+
+/* -------------------------------------------------------------------------- */
+/* Worker seal — additive netFlags / netFlagsSources in x-intel-edge-geo       */
+/* (structure check: worker/index.js cannot be imported here, so its source    */
+/* is verified textually — same approach the repo's other .mjs suites use)     */
+/* -------------------------------------------------------------------------- */
+
+section("worker seal — netFlags + netFlagsSources (additive)");
+
+const workerSource = readFileSync(new URL('./../worker/index.js', import.meta.url), 'utf8');
+
+const buildEdgeGeoStart = workerSource.indexOf('function buildEdgeGeoHeader(request)');
+const buildEdgeGeoEnd = workerSource.indexOf('\nfunction ', buildEdgeGeoStart + 1);
+check(
+  'buildEdgeGeoHeader exists and is locatable',
+  buildEdgeGeoStart > 0 && buildEdgeGeoEnd > buildEdgeGeoStart
+);
+const sealFn = buildEdgeGeoStart > 0 ? workerSource.slice(buildEdgeGeoStart, buildEdgeGeoEnd) : '';
+
+check(
+  'payload carries netFlags and netFlagsSources alongside asn/organization',
+  sealFn.includes('organization: cfString(cf.asOrganization)') &&
+    sealFn.includes('netFlags: netFlagsSeal.netFlags') &&
+    sealFn.includes('netFlagsSources: netFlagsSeal.netFlagsSources') &&
+    sealFn.indexOf('netFlags: netFlagsSeal.netFlags') >
+      sealFn.indexOf('organization: cfString(cf.asOrganization)')
+);
+
+check(
+  'seal fields appear exactly once (additive, no duplication)',
+  (sealFn.match(/netFlags: netFlagsSeal\.netFlags/g) ?? []).length === 1 &&
+    (sealFn.match(/netFlagsSources: netFlagsSeal\.netFlagsSources/g) ?? []).length === 1
+);
+
+check(
+  'worker imports the generated netIntelTable module',
+  workerSource.includes("from '../src/lib/netIntelTable.ts'") &&
+    workerSource.includes('netLookup') &&
+    workerSource.includes('NET_INTEL_META')
+);
+
+check(
+  'netFlagSeal helper is defensive (try/catch, 0 = no data, never throws)',
+  /function netFlagSeal\(request\)/.test(workerSource) &&
+    /netFlagSeal[\s\S]*?try\s*\{[\s\S]*?\}\s*catch/.test(workerSource)
+);
+
+check(
+  'existing seal contract untouched: v, asn, organization, rtt fields still present',
+  sealFn.includes('v: 1') &&
+    sealFn.includes('asn:') &&
+    sealFn.includes('clientRttMs:') &&
+    sealFn.includes('rttTransport:') &&
+    sealFn.includes('rttStatus:')
+);
+
+check(
+  'netFlagsSources is a plain string sourced from NET_INTEL_META provenance',
+  /NET_FLAG_SOURCES[\s\S]*?NET_INTEL_META\.sources[\s\S]*?\.join\('\,'\)/.test(workerSource)
 );
 
 /* -------------------------------------------------------------------------- */

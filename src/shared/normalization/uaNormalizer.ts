@@ -115,6 +115,14 @@ export interface NormalizedIdentity {
   form_factors?: string[];
   /** True when `Sec-CH-UA-Wow64` / UAData `wow64` reports a 32-bit process on 64-bit OS. */
   wow64?: boolean;
+  /**
+   * S19 — true when the UA is a command-line tool / HTTP-library token (`curl/8.5.0`,
+   * `python-requests/…`, …). The verifier maps this onto the hard reason id
+   * `ua.automation-signature`. Always published (false when absent).
+   */
+  automation_signature?: boolean;
+  /** S19 — canonical tool id ('curl', 'wget', 'python-requests', …) when flagged. */
+  automation_tool?: string;
 }
 
 export interface NormalizeIdentityInput {
@@ -1469,6 +1477,67 @@ function runtimeSignalsFromInput(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Internal helpers — non-browser automation tools (S19)                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * S19 — command-line tools and HTTP libraries that send a bare `tool/version`
+ * User-Agent. They are automation signatures, not browsers: the identity keeps the
+ * TOOL NAME as `browser_name` (a full browser sending `curl/8.5.0` used to degrade
+ * to 'Unknown' with no flag at all), and the additive `automation_signature` flag
+ * marks the bucket the verifier maps to the hard reason id `ua.automation-signature`
+ * (verdict.ts / botVerifier.ts HARD_REASONS). The scan is additive metadata only —
+ * it never overrides a resolved browser identity, so the search-crawler / AI-token
+ * orderings (specific before generic) are untouched.
+ */
+interface AutomationToolSpec {
+  /** Machine-facing token id (published as `automation_tool`). */
+  id: string;
+  /** Human-facing tool name (published as `browser_name`). */
+  name: string;
+  /** UA token; capture group 1 = tool version when the tool emits one. */
+  token: RegExp;
+}
+
+const AUTOMATION_TOOL_SPECS: readonly AutomationToolSpec[] = [
+  { id: 'curl', name: 'curl', token: /(?:^|[\s(])curl\/([\d.]+)/i },
+  { id: 'wget', name: 'Wget', token: /(?:^|[\s(])wget\/([\d.]+)/i },
+  { id: 'python-requests', name: 'Python Requests', token: /python-requests\/([\d.]+)/i },
+  { id: 'python-urllib', name: 'Python urllib', token: /python-urllib\/([\d.]+)/i },
+  { id: 'go-http-client', name: 'Go HTTP Client', token: /go-http-client\/?([\d.]*)/i },
+  { id: 'java', name: 'Java', token: /(?:^|[\s(])Java\/([\w.]+)/ },
+  { id: 'axios', name: 'Axios', token: /(?:^|[\s(])axios\/([\d.]+)/i },
+  { id: 'node-fetch', name: 'node-fetch', token: /(?:^|[\s(])node-fetch\/?([\d.]*)/i },
+  { id: 'libwww-perl', name: 'libwww-perl', token: /libwww-perl\/([\d.]+)/i },
+  { id: 'okhttp', name: 'OkHttp', token: /okhttp\/([\d.]+)/i },
+];
+
+export interface AutomationToolMatch {
+  id: string;
+  name: string;
+  version: string;
+  major: string;
+}
+
+/**
+ * Pure, total: returns the first matching command-line / HTTP-library tool for a UA
+ * string, or null. Exported so the server / verifier can emit the hard reason id
+ * `ua.automation-signature` without re-implementing the token table.
+ */
+export function detectAutomationTool(ua: string): AutomationToolMatch | null {
+  const text = typeof ua === 'string' ? ua : '';
+  if (!text) return null;
+  for (const spec of AUTOMATION_TOOL_SPECS) {
+    const m = spec.token.exec(text);
+    if (m !== null) {
+      const version = (m[1] ?? '').trim();
+      return { id: spec.id, name: spec.name, version, major: majorOf(version) };
+    }
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Public API                                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -1489,6 +1558,8 @@ const BLANK_IDENTITY: NormalizedIdentity = {
   client_type: 'unknown',
   form_factors: [],
   wow64: false,
+  automation_signature: false,
+  automation_tool: '',
 };
 
 /**
@@ -1550,13 +1621,26 @@ export function normalizeIdentity(input: NormalizeIdentityInput): NormalizedIden
         ? runtime.preferredBrowserName
         : browser.name;
 
+    /* S19 — a command-line tool / HTTP-library UA is an automation signature. The tool
+     * name becomes the browser display ONLY when nothing more specific resolved, so a
+     * bare `curl/8.5.0` client is shown as 'curl' instead of 'Unknown'; a real browser
+     * identity (including crawler/AI-agent tokens) always wins the display, and the
+     * automation flag is still published for the verifier. */
+    const automationTool = detectAutomationTool(ua);
+    const showToolName = automationTool !== null && browserName === 'Unknown';
+    const displayBrowserName = showToolName ? automationTool.name : browserName;
+    const displayBrowserFull =
+      showToolName && !browser.full ? automationTool.version : browser.full;
+    const displayBrowserMajor =
+      showToolName && !browser.major ? automationTool.major : browser.major;
+
     const formFactors = [...(uad?.formFactors ?? []), ...secCh.formFactors];
     const identity: NormalizedIdentity = {
       os: osRes.os,
       os_version: osRes.os_version,
-      browser_name: browserName,
-      browser_major_version: browser.major,
-      browser_full_version: browser.full,
+      browser_name: displayBrowserName,
+      browser_major_version: displayBrowserMajor,
+      browser_full_version: displayBrowserFull,
       device: osRes.device,
       device_model: osRes.device_model,
       architecture: archRes.architecture,
@@ -1568,6 +1652,8 @@ export function normalizeIdentity(input: NormalizeIdentityInput): NormalizedIden
       client_type: runtime.client_type,
       form_factors: formFactors,
       wow64: uad?.wow64 === true || secCh.wow64 === true,
+      automation_signature: automationTool !== null,
+      automation_tool: automationTool !== null ? automationTool.id : '',
     };
     if (browser.is_headless_brand) identity.is_headless_brand = true;
 
@@ -1659,6 +1745,10 @@ export interface NormalizedUserAgent {
   formFactors?: string[];
   /** `Sec-CH-UA-Wow64 ?1`. Additive field. */
   wow64?: boolean;
+  /** S19 — true when the UA is a command-line tool / HTTP-library token. */
+  automation_signature?: boolean;
+  /** S19 — canonical tool id ('curl', 'wget', …) when flagged. */
+  automation_tool?: string;
 }
 
 const BLANK_USER_AGENT: NormalizedUserAgent = {
@@ -1677,6 +1767,8 @@ const BLANK_USER_AGENT: NormalizedUserAgent = {
   client_type: 'unknown',
   formFactors: [],
   wow64: false,
+  automation_signature: false,
+  automation_tool: '',
 };
 
 /** Serialises a brand list back into a `Sec-CH-UA*` structured-field string. */
@@ -1835,6 +1927,8 @@ export function normalizeUserAgent(input: NormalizeUserAgentInput): NormalizedUs
       client_type: identity.client_type,
       formFactors: identity.form_factors,
       wow64: identity.wow64,
+      automation_signature: identity.automation_signature,
+      automation_tool: identity.automation_tool,
     };
   } catch {
     return { ...BLANK_USER_AGENT };

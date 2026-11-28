@@ -1,32 +1,54 @@
 /**
  * Three-state VM / hardware integrity resolver (pure, additive, dependency-free).
  *
- * This module is a *shadow* evaluator: it imports nothing from the server, the Worker, or any
+ * This module is a pure evaluator: it imports nothing from the server, the Worker, or any
  * third-party SDK, never mutates its inputs, and never throws. It exists so the VM/hardware
- * trust rules can be reasoned about and tested in isolation before anything is wired into a
- * request path.
+ * trust rules can be reasoned about and tested in isolation; wiring its verdict into a
+ * request path is a caller concern (it stays free of I/O by contract).
  *
  * Trust model (deliberately conservative — false positives are worse than abstention):
- *   - `virtual_machine` is tri-state: `true` (direct hypervisor evidence), `false` (only when
- *     real manufacturer silicon is reported), or `null` (unknown / withheld).
- *   - SwiftShader / llvmpipe / any software rasteriser sets `software_renderer: true` but is
- *     NOT virtual-machine proof: `virtual_machine` stays `null`. The exemption is preserved
- *     even when weak environment hints (low cores, low memory, high jitter, odd audio) are
- *     present, because those hints are never sufficient to promote software rendering to a VM.
+ *   - `virtual_machine` is tri-state:
+ *       `true`  — direct hypervisor evidence, OR >= 2 independent signals agree
+ *                 (a software rasteriser + at least one environment-coherence signal:
+ *                 low cores/memory, atypical audio, elevated frame jitter, weak WebGPU
+ *                 limits). The assertion is published as
+ *                 `virtualisation_assertion: 'virtualisation_confirmed'` (S00/P06).
+ *       `false` — real manufacturer silicon AND no virtualization signal of any kind
+ *                 fired (`'physical_asserted'`). A plain 'no' is NEVER emitted when a
+ *                 virtualization signal fired.
+ *       `null`  — withheld (`'likely_not_proven'`): fewer than 2 independent signals,
+ *                 absence of evidence, or a coherence signal blocking a physical 'no'.
+ *   - SwiftShader / llvmpipe / any software rasteriser sets `software_renderer: true`.
+ *     ALONE it is NOT virtual-machine proof (`virtual_machine` stays `null`); with
+ *     corroborating environment-coherence signals it now ASSERTS the VM verdict above
+ *     instead of degrading to a "virtualisation likely" hedge.
  *   - VMware / VirtualBox / QEMU / Parallels / VirtIO (and kin) are direct hypervisor
  *     signatures and yield `classification: 'hypervisor'`.
  *   - Absence of evidence yields `classification: 'unknown'` with `virtual_machine: null`.
  *     A physical verdict is NEVER asserted from the mere absence of VM evidence; when it is
  *     emitted at all it requires positive silicon evidence and its confidence is capped below
  *     `high` (GPU strings are spoofable claims, not anchors).
- *   - Numeric/WebGPU signals are weak corroboration only: they add reasons and can lower the
- *     confidence of a physical verdict, but can never create a VM verdict on their own.
+ *   - Numeric/WebGPU signals are coherence corroboration only: they add reasons, confirm a
+ *     software-rasteriser verdict and lower the confidence of a physical verdict, but can
+ *     never create a VM verdict on their own.
  *
  * There is intentionally no risk score and no 0-10 weighting anywhere in this module.
  */
 
 export type VmIntegrityConfidence = 'high' | 'medium' | 'low';
 export type VmIntegrityClassification = 'hypervisor' | 'software_renderer' | 'physical' | 'unknown';
+
+/**
+ * S00/P06 — the machine-readable VM assertion, promoted from the shadow semantics:
+ *   - 'virtualisation_confirmed' — `virtual_machine: true` (direct hypervisor evidence or
+ *     >= 2 independent agreeing signals);
+ *   - 'physical_asserted' — `virtual_machine: false` (silicon, no virtualization signal);
+ *   - 'likely_not_proven' — `virtual_machine: null` (withheld / not provable).
+ */
+export type VmVirtualisationAssertion =
+  | 'virtualisation_confirmed'
+  | 'physical_asserted'
+  | 'likely_not_proven';
 
 export interface VmIntegrityInput {
   gpuVendor?: string;
@@ -46,6 +68,8 @@ export interface VmIntegrityResult {
   confidence: VmIntegrityConfidence;
   classification: VmIntegrityClassification;
   reasons: string[];
+  /** S00/P06 — machine-readable assertion matching `virtual_machine` (additive field). */
+  virtualisation_assertion: VmVirtualisationAssertion;
 }
 
 interface SignatureRule {
@@ -133,6 +157,7 @@ function withheld(reasons: string[]): VmIntegrityResult {
     confidence: 'low',
     classification: 'unknown',
     reasons: reasons.length ? reasons : ['VM verdict withheld: no usable evidence'],
+    virtualisation_assertion: 'likely_not_proven',
   };
 }
 
@@ -140,8 +165,10 @@ function withheld(reasons: string[]): VmIntegrityResult {
  * Resolve a three-state VM / hardware integrity verdict from the supplied signals.
  *
  * The function is total: any hostile or non-shaped input degrades to `unknown` rather than
- * throwing. Numeric signals are weak hints only — they can annotate `reasons` and reduce the
- * confidence of a physical verdict, but they never set `virtual_machine` to `true`.
+ * throwing. Numeric signals are coherence corroboration only: they never set
+ * `virtual_machine` to `true` on their own, but together with a software-rasteriser
+ * signature they complete the >= 2-independent-signal assertion
+ * ('virtualisation_confirmed') and they withhold a plain physical 'no' when they fire.
  */
 export function resolveVmIntegrity(input: VmIntegrityInput = {}): VmIntegrityResult {
   try {
@@ -202,29 +229,48 @@ export function resolveVmIntegrity(input: VmIntegrityInput = {}): VmIntegrityRes
       if (software_renderer) {
         reasons.push(`Software rasteriser also present (${swLabel}); recorded, VM verdict driven by hypervisor signature`);
       }
+      reasons.push('virtualisation_confirmed: hypervisor GPU signature (direct evidence)');
       return {
         virtual_machine: true,
         software_renderer,
         confidence: 'high',
         classification: 'hypervisor',
         reasons,
+        virtualisation_assertion: 'virtualisation_confirmed',
       };
     }
 
-    // 2. Software rasteriser: the SwiftShader exemption. No auto-true VM verdict, regardless
-    //    of how "virtual-looking" the weak numeric hints are.
+    // 2. Software rasteriser. ALONE it is the preserved SwiftShader exemption (never VM
+    //    proof on its own). Corroborated by at least one independent environment-coherence
+    //    signal, TWO independent signals agree and the verdict is ASSERTED
+    //    ('virtualisation_confirmed') instead of degrading to a "virtualisation likely"
+    //    hedge (S00/P06 promotion).
     if (swLabel) {
       reasons.push(`Software rasteriser signature matched: ${swLabel}`);
       if (siliconLabel) {
         reasons.push(`A manufacturer-sounding token (${siliconLabel}) was seen but is overridden by the software rasteriser signature`);
       }
-      reasons.push('Software rendering is NOT virtual-machine proof; virtual_machine withheld as null');
+      if (weakNotes.length > 0) {
+        reasons.push(
+          `virtualisation_confirmed: software rasteriser + ${weakNotes.length} independent environment-coherence signal(s) agree (>= 2 independent signals)`
+        );
+        return {
+          virtual_machine: true,
+          software_renderer: true,
+          confidence: 'high',
+          classification: 'software_renderer',
+          reasons,
+          virtualisation_assertion: 'virtualisation_confirmed',
+        };
+      }
+      reasons.push('likely_not_proven: software rendering alone is NOT virtual-machine proof; virtual_machine withheld as null');
       return {
         virtual_machine: null,
         software_renderer: true,
         confidence: 'high',
         classification: 'software_renderer',
         reasons,
+        virtualisation_assertion: 'likely_not_proven',
       };
     }
 
@@ -233,13 +279,17 @@ export function resolveVmIntegrity(input: VmIntegrityInput = {}): VmIntegrityRes
     if (siliconLabel) {
       reasons.push(`Manufacturer GPU silicon reported: ${siliconLabel}`);
       if (weakNotes.length) {
+        // A coherence signal fired, so a plain 'no' is never emitted — the VM question is
+        // withheld ('likely_not_proven') while the silicon still classifies the hardware.
+        reasons.push('likely_not_proven: environment-coherence signals fired, so virtual_machine is withheld rather than a plain physical "no"');
         reasons.push('Constrained/atypical environment hints lower confidence; physical verdict is not asserted confidently');
         return {
-          virtual_machine: false,
+          virtual_machine: null,
           software_renderer: false,
           confidence: 'low',
           classification: 'physical',
           reasons,
+          virtualisation_assertion: 'likely_not_proven',
         };
       }
       reasons.push('Physical verdict capped at medium confidence; hypervisor/software strings are spoofable claims, not anchors');
@@ -249,6 +299,7 @@ export function resolveVmIntegrity(input: VmIntegrityInput = {}): VmIntegrityRes
         confidence: 'medium',
         classification: 'physical',
         reasons,
+        virtualisation_assertion: 'physical_asserted',
       };
     }
 

@@ -6,6 +6,9 @@ import {
   SWIFTSHADER_LABEL,
   confidenceLabelOrNull,
   gpuTruthIsVerified,
+  bindVerifiedStatusLabel,
+  canonicalAgentSpoofed,
+  canonicalVerdictTile,
 } from './canonical';
 
 export type { RiskTier };
@@ -556,9 +559,23 @@ export function buildSmartSignalRows(data: IntelVisitorResponse): SmartSignalRow
   });
 
   const bot = resolveBotVerdict(data);
-  // Additive WBA / official-feed mirrors are surfaced as DETAIL only. The tile's status,
-  // trigger and score stay exactly as the server computed them; a status/feed token is
-  // printed verbatim and never upgraded into a stronger bot verdict on the client.
+  // The status label is bound to the payload's verification PROOF: a spoofed identity always
+  // relabels the claim as spoofed, and a "Verified · Agent" string without server proof
+  // (bot_info identity / verifiedAgentId / valid WBA / official feed match) is downgraded to
+  // "Unverified". Proven labels keep the exact agent wording character-for-character.
+  // A legacy human verdict mirror ("Verified Human") is not a bot answer at all — when the
+  // payload carries a canonical verdict tier, THAT wins instead of the stale mirror.
+  const canonicalTile = canonicalVerdictTile(canonicalView);
+  const legacyHumanMirror =
+    /^verified human$/i.test(bot.status.trim()) || /human interactive session/i.test(bot.status);
+  const botStatus =
+    legacyHumanMirror && canonicalTile
+      ? canonicalTile.status
+      : bindVerifiedStatusLabel(bot.status, canonicalView);
+  const agentClaimSpoofed = canonicalAgentSpoofed(canonicalView);
+  // Additive WBA / official-feed mirrors are surfaced as DETAIL only. The tile's trigger and
+  // score stay exactly as the server computed them; a status/feed token is printed verbatim
+  // and never upgraded into a stronger bot verdict on the client.
   const botEvidenceDetail = [
     canonicalView.wba_status != null ? `WBA ${canonicalView.wba_status}` : null,
     canonicalView.official_bot_feed_match != null &&
@@ -578,11 +595,15 @@ export function buildSmartSignalRows(data: IntelVisitorResponse): SmartSignalRow
   rows.push({
     key: 'bot',
     label: 'Bot',
-    // Verbatim server status — exact agent names are preserved, never recomputed.
-    status: bot.status,
+    // Proof-gated server status — exact agent names are preserved, never recomputed.
+    status: botStatus,
     triggered: bot.triggered,
     detail: [bot.detail, botEvidenceDetail].filter(Boolean).join(' · ') || undefined,
-    badge: signedGoodBot ? 'Signed good bot' : undefined,
+    badge: agentClaimSpoofed
+      ? 'Spoofed identity claim'
+      : signedGoodBot
+      ? 'Signed good bot'
+      : undefined,
   });
 
   // The server's structured `vpn_methods` mirror is the single source of truth. Timezone

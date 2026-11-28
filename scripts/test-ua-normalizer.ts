@@ -328,6 +328,71 @@ check(
   chromium156BrandsOnly,
 );
 
+/* S19 — non-browser automation / command-line tool UAs ----------------------- */
+
+expectIdentity(
+  'S19 curl UA displays the tool name (never Unknown) with the automation flag',
+  { userAgent: 'curl/8.5.0' },
+  {
+    browserName: 'curl',
+    browserMajorVersion: '8',
+    browserFullVersion: '8.5.0',
+    automation_signature: true,
+    automation_tool: 'curl',
+  },
+);
+
+const toolCases: ReadonlyArray<readonly [string, string, string, string]> = [
+  ['wget/1.21.3', 'Wget', 'wget', '1'],
+  ['python-requests/2.31.0', 'Python Requests', 'python-requests', '2'],
+  ['python-urllib/3.11', 'Python urllib', 'python-urllib', '3'],
+  ['Go-http-client/2.0', 'Go HTTP Client', 'go-http-client', '2'],
+  ['Java/17.0.7', 'Java', 'java', '17'],
+  ['axios/1.6.8', 'Axios', 'axios', '1'],
+  ['node-fetch/3.3.2', 'node-fetch', 'node-fetch', '3'],
+  ['libwww-perl/6.68', 'libwww-perl', 'libwww-perl', '6'],
+  ['okhttp/4.11.0', 'OkHttp', 'okhttp', '4'],
+];
+for (const [ua, toolName, toolId, major] of toolCases) {
+  expectIdentity(`S19 ${ua} classifies as an automation tool`, { userAgent: ua }, {
+    browserName: toolName,
+    browserMajorVersion: major,
+    automation_signature: true,
+    automation_tool: toolId,
+  });
+}
+
+expectIdentity(
+  'S19 a full-browser persona sending a curl UA still carries the automation flag',
+  {
+    userAgent: 'curl/8.5.0',
+    clientHints: {
+      fullVersionList: [
+        { brand: 'Not.A/Brand', version: '99.0.0.0' },
+        { brand: 'Google Chrome', version: '153.0.8010.52' },
+      ],
+      platform: 'Windows',
+      platformVersion: '15.0.0',
+    },
+  },
+  { browserName: 'Google Chrome', automation_signature: true, automation_tool: 'curl' },
+);
+
+expectIdentity(
+  'S19 search-crawler classification is untouched by the tool scan',
+  {
+    userAgent:
+      'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html) Chrome/120.0.0.0 Safari/537.36',
+  },
+  { browserName: 'Googlebot', automation_signature: false },
+);
+
+expectIdentity(
+  'S19 a plain browser UA carries no automation flag',
+  { userAgent: windows11ChromeUa },
+  { browserName: 'Google Chrome', automation_signature: false, automation_tool: '' },
+);
+
 /* Assertion helper ---------------------------------------------------------- */
 
 const badDigit = validateUserAgentNormalization({

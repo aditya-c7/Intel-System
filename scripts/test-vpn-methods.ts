@@ -24,6 +24,13 @@ import {
   type ResolvedVpnMethods,
   type VpnMethodsInput,
 } from '../src/lib/vpnMethods';
+import {
+  NET_FLAG_BAD_IP,
+  NET_FLAG_DATACENTER,
+  NET_FLAG_PROXY,
+  NET_FLAG_TOR,
+  NET_FLAG_VPN,
+} from '../src/lib/networkTruth';
 
 /* -------------------------------------------------------------------------- */
 /* Reporting                                                                   */
@@ -400,6 +407,149 @@ function run(): void {
     assert.equal(verdict?.timezone_mismatch, false);
     assert.equal(verdict?.origin_country, null);
     assert.ok((verdict?.reasons.length ?? 0) > 0);
+  });
+
+  section('G. Additive CIDR network-flag evidence (netIntelTable promotion)');
+
+  check('G1', 'VPN flag corroborates public_vpn with an audit reason', () => {
+    const verdict = resolveVpnMethods({ networkFlags: NET_FLAG_VPN });
+    assert.equal(verdict.public_vpn, true);
+    assert.equal(verdict.network_flags, NET_FLAG_VPN);
+    assert.equal(verdict.network_evidence.vpn_cidr, true);
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('CIDR table VPN flag')),
+      JSON.stringify(verdict.reasons)
+    );
+  });
+
+  check('G2', 'TOR flag yields tor_exit evidence without claiming public_vpn or relay', () => {
+    const verdict = resolveVpnMethods({ networkFlags: NET_FLAG_TOR });
+    assert.equal(verdict.network_evidence.tor_exit, true);
+    assert.equal(verdict.public_vpn, false);
+    assert.equal(verdict.relay, false);
+    assert.ok(verdict.reasons.some((r) => r.includes('tor_exit=true')), JSON.stringify(verdict.reasons));
+  });
+
+  check('G3', 'DATACENTER flag is evidence only — never a VPN or relay claim', () => {
+    const verdict = resolveVpnMethods({ networkFlags: NET_FLAG_DATACENTER });
+    assert.equal(verdict.network_evidence.datacenter_cidr, true);
+    assert.equal(verdict.public_vpn, false);
+    assert.equal(verdict.relay, false);
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('never a VPN claim')),
+      JSON.stringify(verdict.reasons)
+    );
+  });
+
+  check('G4', 'BAD_IP and reserved PROXY flags are evidence only', () => {
+    const badIp = resolveVpnMethods({ networkFlags: NET_FLAG_BAD_IP });
+    assert.equal(badIp.network_evidence.bad_ip, true);
+    assert.equal(badIp.public_vpn, false);
+    const proxyCidr = resolveVpnMethods({ networkFlags: NET_FLAG_PROXY });
+    assert.equal(proxyCidr.network_evidence.proxy_cidr, true);
+    assert.equal(proxyCidr.public_vpn, false);
+  });
+
+  check('G5', 'combined flags: evidence bits OR together and public_vpn follows the VPN bit', () => {
+    const verdict = resolveVpnMethods({
+      networkFlags: NET_FLAG_VPN | NET_FLAG_TOR | NET_FLAG_DATACENTER | NET_FLAG_BAD_IP,
+    });
+    assert.equal(verdict.network_flags, NET_FLAG_VPN | NET_FLAG_TOR | NET_FLAG_DATACENTER | NET_FLAG_BAD_IP);
+    assert.deepEqual(verdict.network_evidence, {
+      vpn_cidr: true,
+      datacenter_cidr: true,
+      proxy_cidr: false,
+      tor_exit: true,
+      bad_ip: true,
+    });
+    assert.equal(verdict.public_vpn, true);
+    assert.equal(verdict.relay, false);
+  });
+
+  check('G6', 'malformed networkFlags degrade to zero evidence', () => {
+    for (const junk of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, '3', true, {}]) {
+      const verdict = resolveVpnMethods({ networkFlags: junk as unknown as number });
+      assert.equal(verdict.network_flags, 0, `junk=${String(junk)}`);
+      assert.deepEqual(verdict.network_evidence, {
+        vpn_cidr: false,
+        datacenter_cidr: false,
+        proxy_cidr: false,
+        tor_exit: false,
+        bad_ip: false,
+      });
+      assert.equal(verdict.public_vpn, false);
+    }
+  });
+
+  check('G7', 'verified publicVpn=false plus VPN flag: CIDR evidence still corroborates', () => {
+    const verdict = resolveVpnMethods({ publicVpn: false, networkFlags: NET_FLAG_VPN });
+    assert.equal(verdict.public_vpn, true);
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('from verified publicVpn flag')) === false,
+      'the false param must not be reported as a verified true flag'
+    );
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('CIDR table VPN flag')),
+      JSON.stringify(verdict.reasons)
+    );
+  });
+
+  check('G8', 'flags never touch timezone resolution (standalone TZ mismatch guardrail intact)', () => {
+    const aliasPair = resolveVpnMethods({
+      browserTimezone: 'Asia/Calcutta',
+      ipTimezone: 'Asia/Kolkata',
+      networkFlags: NET_FLAG_VPN | NET_FLAG_TOR | NET_FLAG_DATACENTER,
+    });
+    assert.equal(aliasPair.timezone_mismatch, false);
+    assert.equal(aliasPair.public_vpn, true); // flag evidence, not the timezone
+    const realMismatch = resolveVpnMethods({
+      browserTimezone: 'Asia/Kolkata',
+      ipTimezone: 'America/New_York',
+      networkFlags: 0,
+    });
+    assert.equal(realMismatch.timezone_mismatch, true);
+    assert.equal(realMismatch.public_vpn, false);
+  });
+
+  check('G9', 'network evidence fields are not parity-compared (legacy blocks lack them)', () => {
+    const resolved = resolveVpnMethods({ networkFlags: NET_FLAG_VPN | NET_FLAG_TOR });
+    const issues = vpnMethodsParityIssue(
+      { timezone_mismatch: false, public_vpn: false, relay: false, os_mismatch: false, ml_prediction: false },
+      resolved
+    );
+    assert.deepEqual(issues, ['public_vpn: existing=false resolved=true']);
+  });
+
+  check('G10', 'origin_country is still never invented, even with flags', () => {
+    const verdict = resolveVpnMethods({
+      browserTimezone: 'Asia/Kolkata',
+      networkFlags: NET_FLAG_VPN,
+    });
+    assert.equal(verdict.origin_country, null);
+    assert.ok(
+      verdict.reasons.some((r) => r.includes('never inferred from timezone')),
+      JSON.stringify(verdict.reasons)
+    );
+  });
+
+  check('G11', 'totality: hostile networkFlags getter degrades to safe defaults', () => {
+    let verdict: ResolvedVpnMethods | undefined;
+    assert.doesNotThrow(() => {
+      verdict = resolveVpnMethods({
+        get networkFlags(): number {
+          throw new Error('hostile getter');
+        },
+      } as unknown as VpnMethodsInput);
+    });
+    assert.equal(verdict?.network_flags, 0);
+    assert.deepEqual(verdict?.network_evidence, {
+      vpn_cidr: false,
+      datacenter_cidr: false,
+      proxy_cidr: false,
+      tor_exit: false,
+      bad_ip: false,
+    });
+    assert.equal(verdict?.public_vpn, false);
   });
 }
 

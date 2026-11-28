@@ -382,6 +382,27 @@ export function resolveCursorIdentity(input: {
   userAgent?: string | null;
   /** True when the agent id/name came from a verified signed-agent verdict, not a stale mirror. */
   agentVerified?: boolean;
+  /** True when the payload's verification proof says the identity claim FAILED (spoofed). */
+  agentSpoofed?: boolean;
+}): CursorIdentity | null {
+  const resolved = resolveUnspoofedCursorIdentity(input);
+  // A spoofed identity claim can never ride a verified pill: the label must say spoofed
+  // (bound to the canonical proof, never to the UA claim), whatever name was resolved.
+  if (resolved && input.agentSpoofed === true) {
+    return { kind: 'automation', label: `Spoofed · ${resolved.label}` };
+  }
+  return resolved;
+}
+
+/** Base resolution — the spoofed-claim overlay in `resolveCursorIdentity` wraps this. */
+function resolveUnspoofedCursorIdentity(input: {
+  botSubtype?: string | null;
+  isBot?: boolean;
+  botType?: string | null;
+  agentId?: string | null;
+  agentName?: string | null;
+  userAgent?: string | null;
+  agentVerified?: boolean;
 }): CursorIdentity | null {
   const automationLabel = resolveAutomationLabel(input.botType);
 

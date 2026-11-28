@@ -40,12 +40,11 @@
           "id": "P01-ram-truth",
           "helper": "idbDurabilityTruth",
           "fn": "resolveIdbDurabilityTruth",
-          "args": [
-            {
-              "ratio": { "$input": "diagnostics.idbDurabilityRatio" },
-              "highVariance": { "$input": "diagnostics.idbHighVariance" }
-            }
-          ],
+          "args": [{ 
+            "ratio": { "$input": "diagnostics.idbDurabilityRatio" },
+            "highVariance": { "$input": "diagnostics.idbHighVariance" },
+            "opfsCorroboration": true
+          } ],
           "fields": [
             { "path": "incognito", "op": "true" },
             { "path": "confidence", "op": "eq", "value": "high" },

@@ -101,11 +101,18 @@ const swiftUnderHostileHints = resolveVmIntegrity({
   webgpuLimits: { maxTextureDimension2D: 512, maxBufferSize: 1024 },
 });
 check(
-  'SwiftShader exemption survives low cores/memory/jitter/audio hints',
+  'S00/P06 promotion: SwiftShader + environment coherence ASSERTS the VM verdict',
   swiftUnderHostileHints.software_renderer === true &&
-    swiftUnderHostileHints.virtual_machine === null &&
-    swiftUnderHostileHints.classification === 'software_renderer',
+    swiftUnderHostileHints.virtual_machine === true &&
+    swiftUnderHostileHints.classification === 'software_renderer' &&
+    swiftUnderHostileHints.virtualisation_assertion === 'virtualisation_confirmed',
   brief(swiftUnderHostileHints)
+);
+check(
+  'the confirmed assertion documents the >= 2 independent signals in reasons',
+  swiftUnderHostileHints.reasons.some((r) => /virtualisation_confirmed/.test(r)) &&
+    swiftUnderHostileHints.reasons.some((r) => /2 independent signals|independent/.test(r)),
+  swiftUnderHostileHints.reasons.join(' | ')
 );
 
 const spoofedSilicon = resolveVmIntegrity({ gpuVendor: 'Google Inc.', gpuRenderer: 'SwiftShader masquerading as NVIDIA GeForce RTX 4090' });
@@ -174,6 +181,93 @@ check(
 check('virtual_machine is genuinely tri-state across cases', vmStates.has(true) && vmStates.has(false) && vmStates.has(null), [...vmStates].map(String).join(','));
 check('every result carries at least one reason', all.every((r) => Array.isArray(r.reasons) && r.reasons.length > 0), `${all.filter((r) => r.reasons.length === 0).length} empty`);
 check('no result contains a risk score or numeric score field', all.every((r) => !Object.keys(r).some((k) => /risk|score|rank|weight/i.test(k))), Object.keys(all[0]).join(','));
+
+/* -------------------------------------------------------------------------- */
+/* S00/P06 — virtualisation assertion promotion (>= 2 independent signals)     */
+/* -------------------------------------------------------------------------- */
+section('virtualisation assertion (S00/P06 promotion)');
+
+const swiftOnly = resolveVmIntegrity({ gpuRenderer: 'Google SwiftShader' });
+check(
+  'SwiftShader ALONE stays likely_not_proven (never a VM verdict on its own)',
+  swiftOnly.virtual_machine === null &&
+    swiftOnly.virtualisation_assertion === 'likely_not_proven' &&
+    swiftOnly.classification === 'software_renderer',
+  brief(swiftOnly)
+);
+check(
+  'SwiftShader-alone reason keeps the not-VM-proof wording',
+  swiftOnly.reasons.some((r) => /NOT virtual-machine proof|withheld as null/i.test(r)),
+  swiftOnly.reasons.join(' | ')
+);
+
+check(
+  'direct hypervisor evidence asserts virtualisation_confirmed',
+  vmware.virtual_machine === true && vmware.virtualisation_assertion === 'virtualisation_confirmed',
+  brief(vmware)
+);
+
+check(
+  'clean silicon with no virtualization signal asserts physical',
+  nvidia.virtual_machine === false && nvidia.virtualisation_assertion === 'physical_asserted',
+  brief(nvidia)
+);
+
+const siliconWithCoherence = resolveVmIntegrity({
+  gpuRenderer: 'Intel(R) UHD Graphics 620',
+  cores: 2,
+  memory: 2,
+  renderedFramesJitter: 0.7,
+});
+check(
+  'a coherence signal blocks a plain physical "no" (withheld as likely_not_proven)',
+  siliconWithCoherence.virtual_machine === null &&
+    siliconWithCoherence.virtualisation_assertion === 'likely_not_proven' &&
+    siliconWithCoherence.classification === 'physical',
+  brief(siliconWithCoherence)
+);
+
+check(
+  'weak environment hints alone never assert a VM verdict',
+  weakOnly.virtual_machine === null && weakOnly.virtualisation_assertion === 'likely_not_proven',
+  brief(weakOnly)
+);
+
+check(
+  'empty evidence stays likely_not_proven, never a plain "no"',
+  empty.virtual_machine === null && empty.virtualisation_assertion === 'likely_not_proven',
+  brief(empty)
+);
+
+const hypervisorPlusSoftwareAssert = resolveVmIntegrity({
+  gpuRenderer: 'VMware SVGA3D / SwiftShader fallback',
+});
+check(
+  'hypervisor + software rasteriser asserts virtualisation_confirmed',
+  hypervisorPlusSoftwareAssert.virtual_machine === true &&
+    hypervisorPlusSoftwareAssert.virtualisation_assertion === 'virtualisation_confirmed' &&
+    hypervisorPlusSoftwareAssert.classification === 'hypervisor',
+  brief(hypervisorPlusSoftwareAssert)
+);
+
+check(
+  'no result ever reports physical_asserted while a virtualization signal fired',
+  [swiftOnly, swiftUnderHostileHints, vmware, vbox, qemu, parallels, hyperv, llvmpipe, softwareRasterizer, spoofedSilicon, siliconWithCoherence, weakOnly].every(
+    (r) => !(r.virtualisation_assertion === 'physical_asserted' && (r.software_renderer === true || r.virtual_machine === true))
+  ),
+  'assertion/vm consistency'
+);
+
+check(
+  'the assertion vocabulary is exactly the three documented states',
+  [vmware, vbox, qemu, parallels, hyperv, swiftshader, llvmpipe, nvidia, amd, appleSilicon, mobileSilicon, empty, weakOnly, vague, siliconWithCoherence, swiftOnly, swiftUnderHostileHints].every(
+    (r) =>
+      r.virtualisation_assertion === 'virtualisation_confirmed' ||
+      r.virtualisation_assertion === 'physical_asserted' ||
+      r.virtualisation_assertion === 'likely_not_proven'
+  ),
+  'assertion vocabulary'
+);
 
 /* -------------------------------------------------------------------------- */
 /* Hostile / non-shaped input (non-throwing totality)                          */

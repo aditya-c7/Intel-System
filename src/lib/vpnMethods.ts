@@ -18,6 +18,14 @@
  */
 
 import { canonicalTimezone, timezonesEquivalent } from './timezone';
+import {
+  usableNetFlags,
+  NET_FLAG_BAD_IP,
+  NET_FLAG_DATACENTER,
+  NET_FLAG_PROXY,
+  NET_FLAG_TOR,
+  NET_FLAG_VPN,
+} from './networkTruth';
 
 /* -------------------------------------------------------------------------- */
 /* Input / output contracts                                                    */
@@ -41,6 +49,27 @@ export interface VpnMethodsInput {
   relay?: boolean | null;
   osMismatch?: boolean | null;
   mlPrediction?: boolean | null;
+  /**
+   * Additive (netIntelTable promotion): build-time CIDR flag bits for the connecting IP,
+   * sealed by the Worker as `netFlags` in x-intel-edge-geo (see src/lib/netIntelTable.ts;
+   * bit constants NET_FLAG_* in networkTruth.ts). Null / absent / malformed means "no
+   * network evidence" (0) — it is NEVER a "verified clean" claim.
+   */
+  networkFlags?: number | null;
+}
+
+/** Additive CIDR-table evidence block derived from `networkFlags`. */
+export interface VpnMethodsNetworkEvidence {
+  /** VPN / public-tunnel CIDR (X4BNet vpn feed). */
+  vpn_cidr: boolean;
+  /** Datacenter/hosting CIDR (X4BNet datacenter feed). Evidence only — never a VPN claim. */
+  datacenter_cidr: boolean;
+  /** Reserved PROXY bit; no current feed sets it. */
+  proxy_cidr: boolean;
+  /** Tor bulk-exit-list hit (exact /32). */
+  tor_exit: boolean;
+  /** Abuse-feed blocklist hit (ipsum level 3). Evidence only. */
+  bad_ip: boolean;
 }
 
 /** Shape returned by `resolveVpnMethods`; structurally identical to the server `vpnMethods` block. */
@@ -53,6 +82,10 @@ export interface ResolvedVpnMethods {
   origin_country: string | null;
   /** Human-readable audit trail for every value above. */
   reasons: string[];
+  /** Additive: usable CIDR flag bits echo (0 when absent/malformed). */
+  network_flags: number;
+  /** Additive: CIDR-table evidence. A VPN CIDR flag corroborates public_vpn; the rest are evidence only. */
+  network_evidence: VpnMethodsNetworkEvidence;
 }
 
 /** The comparable subset of a `vpnMethods` block used by the parity diagnostic. */
@@ -105,8 +138,24 @@ function safeDefaults(note: string): ResolvedVpnMethods {
     ml_prediction: false,
     origin_country: null,
     reasons: [note],
+    network_flags: 0,
+    network_evidence: {
+      vpn_cidr: false,
+      datacenter_cidr: false,
+      proxy_cidr: false,
+      tor_exit: false,
+      bad_ip: false,
+    },
   };
 }
+
+const NO_NETWORK_EVIDENCE: VpnMethodsNetworkEvidence = Object.freeze({
+  vpn_cidr: false,
+  datacenter_cidr: false,
+  proxy_cidr: false,
+  tor_exit: false,
+  bad_ip: false,
+});
 
 /* -------------------------------------------------------------------------- */
 /* Canonical resolver                                                          */
@@ -123,6 +172,12 @@ function safeDefaults(note: string): ResolvedVpnMethods {
  * The other methods are simple canonical mirrors of their verified inputs. `canonicalMismatch`
  * is deliberately NOT trusted as a source of truth — it is only surfaced in `reasons` when it
  * disagrees, which is the additive signal a shadow comparison needs.
+ *
+ * Additive promotion (netIntelTable): the optional `networkFlags` input carries the build-time
+ * CIDR bits for the connecting IP. The VPN bit corroborates `public_vpn`; the datacenter / tor /
+ * bad_ip bits are reported as evidence only (`network_evidence` + `reasons`). A CIDR flag never
+ * manufactures a relay, an OS mismatch or a timezone mismatch, and a datacenter CIDR is never
+ * relabelled as a residential proxy or as a VPN by itself.
  */
 export function resolveVpnMethods(
   input: VpnMethodsInput | null | undefined,
@@ -170,12 +225,32 @@ export function resolveVpnMethods(
       );
     }
 
+    /* --- additive CIDR network evidence (netIntelTable promotion) ----------- */
+    // Build-time CIDR flags for the connecting IP. The VPN bit corroborates public_vpn;
+    // datacenter / tor / bad_ip bits are honest EVIDENCE ONLY: a datacenter CIDR never
+    // claims a VPN or a residential proxy, and no flag ever touches timezone resolution.
+    const networkFlags = usableNetFlags(src.networkFlags);
+    const networkEvidence: VpnMethodsNetworkEvidence = networkFlags
+      ? {
+          vpn_cidr: (networkFlags & NET_FLAG_VPN) !== 0,
+          datacenter_cidr: (networkFlags & NET_FLAG_DATACENTER) !== 0,
+          proxy_cidr: (networkFlags & NET_FLAG_PROXY) !== 0,
+          tor_exit: (networkFlags & NET_FLAG_TOR) !== 0,
+          bad_ip: (networkFlags & NET_FLAG_BAD_IP) !== 0,
+        }
+      : NO_NETWORK_EVIDENCE;
+    if (networkEvidence.vpn_cidr) reasons.push('public_vpn corroborated by CIDR table VPN flag (netIntelTable)');
+    if (networkEvidence.datacenter_cidr) reasons.push('datacenter/hosting CIDR flag present (evidence only, never a VPN claim)');
+    if (networkEvidence.proxy_cidr) reasons.push('proxy CIDR flag present (evidence only)');
+    if (networkEvidence.tor_exit) reasons.push('tor_exit=true from CIDR table Tor exit list');
+    if (networkEvidence.bad_ip) reasons.push('bad_ip=true from CIDR table abuse feed (ipsum level 3)');
+
     /* --- concrete tunnel methods ------------------------------------------- */
-    const publicVpn = isTrue(src.publicVpn);
+    const publicVpn = isTrue(src.publicVpn) || networkEvidence.vpn_cidr;
     const relay = isTrue(src.relay);
     const osMismatch = isTrue(src.osMismatch);
     const mlPrediction = isTrue(src.mlPrediction);
-    if (publicVpn) reasons.push('public_vpn=true from verified publicVpn flag');
+    if (isTrue(src.publicVpn)) reasons.push('public_vpn=true from verified publicVpn flag');
     if (relay) reasons.push('relay=true from verified relay flag');
     if (osMismatch) reasons.push('os_mismatch=true from verified osMismatch flag');
     if (mlPrediction) reasons.push('ml_prediction=true from verified mlPrediction flag');
@@ -196,6 +271,8 @@ export function resolveVpnMethods(
       ml_prediction: mlPrediction,
       origin_country: originCountry,
       reasons,
+      network_flags: networkFlags,
+      network_evidence: networkEvidence,
     };
   } catch {
     return safeDefaults('resolveVpnMethods: unexpected input; returning safe defaults');

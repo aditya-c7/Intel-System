@@ -97,6 +97,12 @@ export interface ResolveVisitorInput {
   distinctStorageSeedsCount?: number | null;
   /** snake_case alias of `distinctStorageSeedsCount` (scorer/ledger spelling). */
   distinct_storage_seeds_count?: number | null;
+  /**
+   * Confirmed navigator tampering (spoofed getters / forged UA-CH). Forwarded to the
+   * fingerprint engine so spoofable CPU-core / RAM / platform mismatches carry a ZERO
+   * penalty instead of splitting a real returning machine. Never a hard veto.
+   */
+  navigatorTampering?: boolean | null;
 }
 
 /** Auxiliary identity link for cross-browser stitches. */
@@ -271,9 +277,15 @@ const NEUTRAL_COMPARISON = { score: 0, violations: [] as string[], engineMode: n
 /**
  * Adapts a resolver profile to the engine's `ComparisonInput`. The concise `timezone`
  * string is kept for the blocking index, while the engine-native `timezoneSignals`
- * object is promoted into the `timezone` family slot for scoring.
+ * object is promoted into the `timezone` family slot for scoring. The OS family is
+ * mirrored into `cpu.osFamily` so the platform soft-penalty (and only a soft penalty —
+ * the hard veto is reserved for ISA contradictions) can see it. `navigatorTampering`
+ * rides on the INCOMING side only: stored profiles never carry live tampering state.
  */
-function engineInput(profile: BlockKeyProfile | ResolverProfile | null): ComparisonInput {
+function engineInput(
+  profile: BlockKeyProfile | ResolverProfile | null,
+  navigatorTampering?: boolean | null
+): ComparisonInput {
   const source = (profile ?? {}) as Record<string, unknown>;
   const adapted: Record<string, unknown> = { ...source };
   const timezone = source['timezone'];
@@ -284,6 +296,17 @@ function engineInput(profile: BlockKeyProfile | ResolverProfile | null): Compari
     typeof timezoneSignals === 'object'
   ) {
     adapted['timezone'] = timezoneSignals;
+  }
+  const osFamily = normalizeText((source['os'] as BlockKeyProfile['os'])?.family);
+  if (osFamily) {
+    const cpu = (source['cpu'] ?? {}) as Record<string, unknown>;
+    adapted['cpu'] = { ...cpu, osFamily: cpu['osFamily'] ?? osFamily };
+  }
+  if (navigatorTampering === true) {
+    adapted['navigatorTampering'] = true;
+  } else {
+    // The stored side must never inherit a stale tampering flag from persisted JSON.
+    delete adapted['navigatorTampering'];
   }
   return adapted as unknown as ComparisonInput;
 }
@@ -298,14 +321,18 @@ function engineInput(profile: BlockKeyProfile | ResolverProfile | null): Compari
  * attempts are defensive fallbacks for older or object-style signatures. All
  * failures collapse to a neutral zero-score comparison.
  */
-async function runEngine(incoming: ResolverProfile, stored: BlockKeyProfile | null) {
+async function runEngine(
+  incoming: ResolverProfile,
+  stored: BlockKeyProfile | null,
+  navigatorTampering?: boolean | null
+) {
   const engine = compareFingerprints as unknown as
     | ((...args: unknown[]) => unknown)
     | null;
   if (typeof engine !== 'function') return NEUTRAL_COMPARISON;
 
-  const storedInput = engineInput(stored);
-  const incomingInput = engineInput(incoming);
+  const storedInput = engineInput(stored, false);
+  const incomingInput = engineInput(incoming, navigatorTampering);
 
   const pickMode = (): string => {
     try {
@@ -690,7 +717,11 @@ export async function resolveVisitor(db: AIBotDatabase, input: ResolveVisitorInp
         continue;
       }
 
-      const { score, violations, engineMode } = await runEngine(profile, stored.profile);
+      const { score, violations, engineMode } = await runEngine(
+        profile,
+        stored.profile,
+        input.navigatorTampering === true
+      );
       if (violations.includes('version_downgrade_anomaly')) continue;
       const tier = tierForEngineMode(engineMode) || tierForScore(score);
       if (!tier || score < tier.min) continue;

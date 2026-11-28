@@ -27,9 +27,18 @@
           "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
           "clientHints": {
             "fullVersionList": [
-              { "brand": "Not.A/Brand", "version": "99.0.0.0" },
-              { "brand": "Chromium", "version": "153.0.8010.52" },
-              { "brand": "Google Chrome", "version": "153.0.8010.52" }
+              {
+                "brand": "Not.A/Brand",
+                "version": "99.0.0.0"
+              },
+              {
+                "brand": "Chromium",
+                "version": "153.0.8010.52"
+              },
+              {
+                "brand": "Google Chrome",
+                "version": "153.0.8010.52"
+              }
             ],
             "platform": "Windows",
             "platformVersion": "15.0.0",
@@ -40,7 +49,11 @@
         "firefox": {
           "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0"
         },
-        "geoPoint": { "lat": 52.37, "lon": 4.89, "accuracyMeters": 12 },
+        "geoPoint": {
+          "lat": 52.37,
+          "lon": 4.89,
+          "accuracyMeters": 12
+        },
         "cleanPrivacy": {},
         "cleanProxy": {},
         "cleanTamper": {}
@@ -50,76 +63,190 @@
           "id": "B01-chrome",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "chrome" }],
+          "args": [
+            {
+              "$input": "chrome"
+            }
+          ],
           "fields": [
-            { "path": "os", "op": "eq", "value": "Windows" },
-            { "path": "osVersion", "op": "eq", "value": "11" },
-            { "path": "browserName", "op": "eq", "value": "Google Chrome" },
-            { "path": "browserMajorVersion", "op": "eq", "value": "153" },
-            { "path": "architecture", "op": "eq", "value": "x86_64" },
-            { "path": "device", "op": "eq", "value": "Desktop" }
+            {
+              "path": "os",
+              "op": "eq",
+              "value": "Windows"
+            },
+            {
+              "path": "osVersion",
+              "op": "eq",
+              "value": "11"
+            },
+            {
+              "path": "browserName",
+              "op": "eq",
+              "value": "Google Chrome"
+            },
+            {
+              "path": "browserMajorVersion",
+              "op": "eq",
+              "value": "153"
+            },
+            {
+              "path": "architecture",
+              "op": "eq",
+              "value": "x86_64"
+            },
+            {
+              "path": "device",
+              "op": "eq",
+              "value": "Desktop"
+            }
           ]
         },
         {
           "id": "B01-firefox",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "firefox" }],
+          "args": [
+            {
+              "$input": "firefox"
+            }
+          ],
           "fields": [
-            { "path": "os", "op": "eq", "value": "Windows" },
-            { "path": "osVersion", "op": "eq", "value": "10" },
-            { "path": "browserName", "op": "eq", "value": "Firefox" }
+            {
+              "path": "os",
+              "op": "eq",
+              "value": "Windows"
+            },
+            {
+              "path": "osVersion",
+              "op": "eq",
+              "value": "10"
+            },
+            {
+              "path": "browserName",
+              "op": "eq",
+              "value": "Firefox"
+            }
           ]
         },
         {
           "id": "B01-ua-invariants",
           "helper": "uaNormalizer",
           "fn": "validateUserAgentNormalization",
-          "args": [{ "$result": "B01-chrome" }],
-          "fields": [{ "path": "", "op": "lengthEq", "value": 0 }]
+          "args": [
+            {
+              "$result": "B01-chrome"
+            }
+          ],
+          "fields": [
+            {
+              "path": "",
+              "op": "lengthEq",
+              "value": 0
+            }
+          ]
         },
         {
           "id": "B01-privacy",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "cleanPrivacy" }],
+          "args": [
+            {
+              "$input": "cleanPrivacy"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "false" },
-            { "path": "signatures", "op": "lengthEq", "value": 0 },
-            { "path": "suppressAntiDetectPenalty", "op": "false" }
+            {
+              "path": "privacy_settings",
+              "op": "false"
+            },
+            {
+              "path": "signatures",
+              "op": "lengthEq",
+              "value": 0
+            },
+            {
+              "path": "suppressAntiDetectPenalty",
+              "op": "false"
+            }
           ]
         },
         {
           "id": "B01-proxy",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "cleanProxy" }],
+          "args": [
+            {
+              "$input": "cleanProxy"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "false" },
-            { "path": "proxy_type", "op": "null" },
-            { "path": "confidence", "op": "eq", "value": "low" }
+            {
+              "path": "proxy",
+              "op": "false"
+            },
+            {
+              "path": "proxy_type",
+              "op": "null"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "low"
+            }
           ]
         },
         {
           "id": "B01-tamper",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "cleanTamper" }],
+          "args": [
+            {
+              "$input": "cleanTamper"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "false" },
-            { "path": "anomaly_score", "op": "eq", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "false"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "eq",
+              "value": 0
+            }
           ]
         },
         {
           "id": "B01-proximity",
           "helper": "hexProximity",
           "fn": "proximityFromGeolocation",
-          "args": [{ "$input": "geoPoint" }, "benchmark-salt"],
+          "args": [
+            {
+              "$input": "geoPoint"
+            },
+            "benchmark-salt"
+          ],
           "fields": [
-            { "path": "proximity.id", "op": "matches", "value": "^hex_[0-9a-f]{32}$" },
-            { "path": "proximity.precision_radius", "op": "eq", "value": 75 },
-            { "path": "proximity.confidence", "op": "gt", "value": 0 },
-            { "path": "reason", "op": "matches", "value": "no IP-geolocation fallback" }
+            {
+              "path": "proximity.id",
+              "op": "matches",
+              "value": "^hex_[0-9a-f]{32}$"
+            },
+            {
+              "path": "proximity.precision_radius",
+              "op": "eq",
+              "value": 75
+            },
+            {
+              "path": "proximity.confidence",
+              "op": "gt",
+              "value": 0
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "no IP-geolocation fallback"
+            }
           ]
         }
       ]
@@ -129,68 +256,163 @@
       "name": "Incognito",
       "scenario": "incognito",
       "input": {
-        "ram": { "ratio": 0.531, "highVariance": false },
-        "normal": { "ratio": 2.701, "highVariance": true },
-        "deadband": { "ratio": 1.41, "highVariance": true },
-        "vetoed": { "ratio": 0.4, "persistedGrant": true }
+        "ram": {
+          "ratio": 0.531,
+          "highVariance": false
+        },
+        "normal": {
+          "ratio": 2.701,
+          "highVariance": true
+        },
+        "deadband": {
+          "ratio": 1.41,
+          "highVariance": true
+        },
+        "vetoed": {
+          "ratio": 0.4,
+          "persistedGrant": true
+        },
+        "ramCorroborated": {
+          "ratio": 0.531,
+          "highVariance": false,
+          "opfsCorroboration": true
+        }
       },
       "expected": [
         {
           "id": "B02-ram",
           "helper": "idbDurabilityTruth",
           "fn": "resolveIdbDurabilityTruth",
-          "args": [{ "$input": "ram" }],
+          "args": [
+            {
+              "$input": "ramCorroborated"
+            }
+          ],
           "fields": [
-            { "path": "incognito", "op": "true" },
-            { "path": "confidence", "op": "eq", "value": "high" },
-            { "path": "rule", "op": "eq", "value": "strong_ram_signature" }
+            {
+              "path": "incognito",
+              "op": "true"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            },
+            {
+              "path": "rule",
+              "op": "eq",
+              "value": "strong_ram_signature"
+            }
           ]
         },
         {
           "id": "B02-normal",
           "helper": "idbDurabilityTruth",
           "fn": "resolveIdbDurabilityTruth",
-          "args": [{ "$input": "normal" }],
+          "args": [
+            {
+              "$input": "normal"
+            }
+          ],
           "fields": [
-            { "path": "incognito", "op": "false" },
-            { "path": "confidence", "op": "eq", "value": "high" },
-            { "path": "rule", "op": "eq", "value": "disk_backed" }
+            {
+              "path": "incognito",
+              "op": "false"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            },
+            {
+              "path": "rule",
+              "op": "eq",
+              "value": "disk_backed"
+            }
           ]
         },
         {
           "id": "B02-deadband",
           "helper": "idbDurabilityTruth",
           "fn": "resolveIdbDurabilityTruth",
-          "args": [{ "$input": "deadband" }],
+          "args": [
+            {
+              "$input": "deadband"
+            }
+          ],
           "fields": [
-            { "path": "incognito", "op": "false" },
-            { "path": "confidence", "op": "eq", "value": "low" },
-            { "path": "rule", "op": "eq", "value": "deadband" }
+            {
+              "path": "incognito",
+              "op": "false"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "low"
+            },
+            {
+              "path": "rule",
+              "op": "eq",
+              "value": "deadband"
+            }
           ]
         },
         {
           "id": "B02-veto",
           "helper": "idbDurabilityTruth",
           "fn": "resolveIdbDurabilityTruth",
-          "args": [{ "$input": "vetoed" }],
+          "args": [
+            {
+              "$input": "vetoed"
+            }
+          ],
           "fields": [
-            { "path": "incognito", "op": "false" },
-            { "path": "rule", "op": "eq", "value": "vetoed" }
+            {
+              "path": "incognito",
+              "op": "false"
+            },
+            {
+              "path": "rule",
+              "op": "eq",
+              "value": "vetoed"
+            }
           ]
         },
         {
           "id": "B02-marker-keep",
           "helper": "idbDurabilityTruth",
           "fn": "shouldApplyMarkerVeto",
-          "args": [true, { "$result": "B02-ram" }, 0.531],
-          "fields": [{ "path": "", "op": "false" }]
+          "args": [
+            true,
+            {
+              "$result": "B02-ram"
+            },
+            0.531
+          ],
+          "fields": [
+            {
+              "path": "",
+              "op": "false"
+            }
+          ]
         },
         {
           "id": "B02-marker-veto",
           "helper": "idbDurabilityTruth",
           "fn": "shouldApplyMarkerVeto",
-          "args": [true, { "$result": "B02-normal" }, 2.701],
-          "fields": [{ "path": "", "op": "true" }]
+          "args": [
+            true,
+            {
+              "$result": "B02-normal"
+            },
+            2.701
+          ],
+          "fields": [
+            {
+              "path": "",
+              "op": "true"
+            }
+          ]
         }
       ]
     },
@@ -201,7 +423,10 @@
       "input": {
         "chrome": {
           "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
-          "clientHints": { "platform": "Windows", "platformVersion": "15.0.0" }
+          "clientHints": {
+            "platform": "Windows",
+            "platformVersion": "15.0.0"
+          }
         },
         "firefox": {
           "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0"
@@ -212,23 +437,62 @@
           "id": "B03-chrome",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "chrome" }],
+          "args": [
+            {
+              "$input": "chrome"
+            }
+          ],
           "fields": [
-            { "path": "os", "op": "eq", "value": "Windows" },
-            { "path": "osVersion", "op": "eq", "value": "11" },
-            { "path": "browserName", "op": "eq", "value": "Google Chrome" }
+            {
+              "path": "os",
+              "op": "eq",
+              "value": "Windows"
+            },
+            {
+              "path": "osVersion",
+              "op": "eq",
+              "value": "11"
+            },
+            {
+              "path": "browserName",
+              "op": "eq",
+              "value": "Google Chrome"
+            }
           ]
         },
         {
           "id": "B03-firefox",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "firefox" }],
+          "args": [
+            {
+              "$input": "firefox"
+            }
+          ],
           "fields": [
-            { "path": "os", "op": "eqResult", "value": { "result": "B03-chrome", "path": "os" } },
-            { "path": "osVersion", "op": "eq", "value": "10" },
-            { "path": "browserName", "op": "eq", "value": "Firefox" },
-            { "path": "browserName", "op": "neq", "value": "Google Chrome" }
+            {
+              "path": "os",
+              "op": "eqResult",
+              "value": {
+                "result": "B03-chrome",
+                "path": "os"
+              }
+            },
+            {
+              "path": "osVersion",
+              "op": "eq",
+              "value": "10"
+            },
+            {
+              "path": "browserName",
+              "op": "eq",
+              "value": "Firefox"
+            },
+            {
+              "path": "browserName",
+              "op": "neq",
+              "value": "Google Chrome"
+            }
           ]
         }
       ]
@@ -246,8 +510,14 @@
         },
         "proxyNoEvidence": {},
         "stealthObservations": [
-          { "id": "marionette", "observed": true },
-          { "id": "pwInitScripts", "observed": true }
+          {
+            "id": "marionette",
+            "observed": true
+          },
+          {
+            "id": "pwInitScripts",
+            "observed": true
+          }
         ],
         "signedGood": true
       },
@@ -256,32 +526,75 @@
           "id": "B04-proxy-exempt",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "proxyExempt" }],
+          "args": [
+            {
+              "$input": "proxyExempt"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "false" },
-            { "path": "proxy_type", "op": "null" },
-            { "path": "reason", "op": "includes", "value": "good-bot" }
+            {
+              "path": "proxy",
+              "op": "false"
+            },
+            {
+              "path": "proxy_type",
+              "op": "null"
+            },
+            {
+              "path": "reason",
+              "op": "includes",
+              "value": "good-bot"
+            }
           ]
         },
         {
           "id": "B04-proxy-none",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "proxyNoEvidence" }],
+          "args": [
+            {
+              "$input": "proxyNoEvidence"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "false" },
-            { "path": "confidence", "op": "eq", "value": "low" }
+            {
+              "path": "proxy",
+              "op": "false"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "low"
+            }
           ]
         },
         {
           "id": "B04-stealth-signed",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "stealthObservations" }, { "$input": "signedGood" }],
+          "args": [
+            {
+              "$input": "stealthObservations"
+            },
+            {
+              "$input": "signedGood"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "false" },
-            { "path": "hard", "op": "includes", "value": "marionette" },
-            { "path": "reasons", "op": "includes", "value": "signed-agent" }
+            {
+              "path": "detected",
+              "op": "false"
+            },
+            {
+              "path": "hard",
+              "op": "includes",
+              "value": "marionette"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "signed-agent"
+            }
           ]
         }
       ]
@@ -295,8 +608,14 @@
           "userAgent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
         },
         "stealthObservations": [
-          { "id": "marionette", "observed": true },
-          { "id": "ipcFloodingProtection", "observed": true }
+          {
+            "id": "marionette",
+            "observed": true
+          },
+          {
+            "id": "ipcFloodingProtection",
+            "observed": true
+          }
         ],
         "datacenterProxy": {
           "datacenterResult": true,
@@ -310,32 +629,74 @@
           "id": "B05-ua-claim",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "claimedBotUA" }],
+          "args": [
+            {
+              "$input": "claimedBotUA"
+            }
+          ],
           "fields": [
-            { "path": "browserName", "op": "eq", "value": "Googlebot" },
-            { "path": "browserMajorVersion", "op": "eq", "value": "2" }
+            {
+              "path": "browserName",
+              "op": "eq",
+              "value": "Googlebot"
+            },
+            {
+              "path": "browserMajorVersion",
+              "op": "eq",
+              "value": "2"
+            }
           ]
         },
         {
           "id": "B05-stealth",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "stealthObservations" }],
+          "args": [
+            {
+              "$input": "stealthObservations"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "true" },
-            { "path": "hard", "op": "lengthEq", "value": 2 },
-            { "path": "reasons", "op": "includes", "value": "automated-runtime" }
+            {
+              "path": "detected",
+              "op": "true"
+            },
+            {
+              "path": "hard",
+              "op": "lengthEq",
+              "value": 2
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "automated-runtime"
+            }
           ]
         },
         {
           "id": "B05-proxy",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "datacenterProxy" }],
+          "args": [
+            {
+              "$input": "datacenterProxy"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "true" },
-            { "path": "proxy_type", "op": "eq", "value": "data_center" },
-            { "path": "confidence", "op": "eq", "value": "high" }
+            {
+              "path": "proxy",
+              "op": "true"
+            },
+            {
+              "path": "proxy_type",
+              "op": "eq",
+              "value": "data_center"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            }
           ]
         }
       ]
@@ -346,18 +707,47 @@
       "scenario": "stealth_frameworks",
       "input": {
         "playwright": [
-          { "id": "pwInitScripts", "observed": true },
-          { "id": "exposeFunctionLeak", "observed": true }
+          {
+            "id": "pwInitScripts",
+            "observed": true
+          },
+          {
+            "id": "exposeFunctionLeak",
+            "observed": true
+          }
         ],
-        "cdpCorroborated": [{ "id": "cdpBindingGlobals", "observed": true, "corroborated": true }],
-        "mediumBare": [{ "id": "runtimeEnableLeak", "observed": true }],
+        "cdpCorroborated": [
+          {
+            "id": "cdpBindingGlobals",
+            "observed": true,
+            "corroborated": true
+          }
+        ],
+        "mediumBare": [
+          {
+            "id": "runtimeEnableLeak",
+            "observed": true
+          }
+        ],
         "mediumWithWeak": [
-          { "id": "storagePartitioning", "observed": true },
-          { "id": "popupBlocking", "observed": true }
+          {
+            "id": "storagePartitioning",
+            "observed": true
+          },
+          {
+            "id": "popupBlocking",
+            "observed": true
+          }
         ],
         "weakPair": [
-          { "id": "sourceUrlLeak", "observed": true },
-          { "id": "popupBlocking", "observed": true }
+          {
+            "id": "sourceUrlLeak",
+            "observed": true
+          },
+          {
+            "id": "popupBlocking",
+            "observed": true
+          }
         ]
       },
       "expected": [
@@ -365,48 +755,105 @@
           "id": "B06-playwright",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "playwright" }],
+          "args": [
+            {
+              "$input": "playwright"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "true" },
-            { "path": "hard", "op": "includes", "value": "pwInitScripts" },
-            { "path": "hard", "op": "includes", "value": "exposeFunctionLeak" }
+            {
+              "path": "detected",
+              "op": "true"
+            },
+            {
+              "path": "hard",
+              "op": "includes",
+              "value": "pwInitScripts"
+            },
+            {
+              "path": "hard",
+              "op": "includes",
+              "value": "exposeFunctionLeak"
+            }
           ]
         },
         {
           "id": "B06-cdp-corroborated",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "cdpCorroborated" }],
+          "args": [
+            {
+              "$input": "cdpCorroborated"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "true" },
-            { "path": "hard", "op": "includes", "value": "cdpBindingGlobals" }
+            {
+              "path": "detected",
+              "op": "true"
+            },
+            {
+              "path": "hard",
+              "op": "includes",
+              "value": "cdpBindingGlobals"
+            }
           ]
         },
         {
           "id": "B06-medium-bare",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "mediumBare" }],
+          "args": [
+            {
+              "$input": "mediumBare"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "false" },
-            { "path": "reasons", "op": "notIncludes", "value": "automated-runtime" }
+            {
+              "path": "detected",
+              "op": "false"
+            },
+            {
+              "path": "reasons",
+              "op": "notIncludes",
+              "value": "automated-runtime"
+            }
           ]
         },
         {
           "id": "B06-medium-with-weak",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "mediumWithWeak" }],
-          "fields": [{ "path": "detected", "op": "true" }]
+          "args": [
+            {
+              "$input": "mediumWithWeak"
+            }
+          ],
+          "fields": [
+            {
+              "path": "detected",
+              "op": "true"
+            }
+          ]
         },
         {
           "id": "B06-weak-pair",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "weakPair" }],
+          "args": [
+            {
+              "$input": "weakPair"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "false" },
-            { "path": "hard", "op": "lengthEq", "value": 0 }
+            {
+              "path": "detected",
+              "op": "false"
+            },
+            {
+              "path": "hard",
+              "op": "lengthEq",
+              "value": 0
+            }
           ]
         }
       ]
@@ -416,11 +863,27 @@
       "name": "DevTools",
       "scenario": "devtools",
       "input": {
-        "cdpBare": [{ "id": "cdpBindingGlobals", "observed": true }],
-        "cdpInactive": [{ "id": "cdpBindingGlobals", "observed": false }],
+        "cdpBare": [
+          {
+            "id": "cdpBindingGlobals",
+            "observed": true
+          }
+        ],
+        "cdpInactive": [
+          {
+            "id": "cdpBindingGlobals",
+            "observed": false
+          }
+        ],
         "cdpWithMedium": [
-          { "id": "runtimeEnableLeak", "observed": true },
-          { "id": "cdpBindingGlobals", "observed": true }
+          {
+            "id": "runtimeEnableLeak",
+            "observed": true
+          },
+          {
+            "id": "cdpBindingGlobals",
+            "observed": true
+          }
         ]
       },
       "expected": [
@@ -428,31 +891,69 @@
           "id": "B07-cdp-bare",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "cdpBare" }],
+          "args": [
+            {
+              "$input": "cdpBare"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "false" },
-            { "path": "ids", "op": "includes", "value": "cdpBindingGlobals" },
-            { "path": "reasons", "op": "includes", "value": "developer_tools" }
+            {
+              "path": "detected",
+              "op": "false"
+            },
+            {
+              "path": "ids",
+              "op": "includes",
+              "value": "cdpBindingGlobals"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "developer_tools"
+            }
           ]
         },
         {
           "id": "B07-cdp-inactive",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "cdpInactive" }],
+          "args": [
+            {
+              "$input": "cdpInactive"
+            }
+          ],
           "fields": [
-            { "path": "ids", "op": "lengthEq", "value": 0 },
-            { "path": "reasons", "op": "includes", "value": "not_detected" }
+            {
+              "path": "ids",
+              "op": "lengthEq",
+              "value": 0
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "not_detected"
+            }
           ]
         },
         {
           "id": "B07-cdp-does-not-corroborate",
           "helper": "stealthSignals",
           "fn": "evaluateStealthSignals",
-          "args": [{ "$input": "cdpWithMedium" }],
+          "args": [
+            {
+              "$input": "cdpWithMedium"
+            }
+          ],
           "fields": [
-            { "path": "detected", "op": "false" },
-            { "path": "hard", "op": "lengthEq", "value": 0 }
+            {
+              "path": "detected",
+              "op": "false"
+            },
+            {
+              "path": "hard",
+              "op": "lengthEq",
+              "value": 0
+            }
           ]
         }
       ]
@@ -484,31 +985,69 @@
           "id": "B08-activetext",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "osSpoof" }],
+          "args": [
+            {
+              "$input": "osSpoof"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "true" },
-            { "path": "anomaly_score", "op": "gt", "value": 0 },
-            { "path": "reasons", "op": "includes", "value": "ActiveText color implies" }
+            {
+              "path": "anti_detect_browser",
+              "op": "true"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "gt",
+              "value": 0
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "ActiveText color implies"
+            }
           ]
         },
         {
           "id": "B08-shader-contradiction",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "shaderSpoof" }],
+          "args": [
+            {
+              "$input": "shaderSpoof"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "true" },
-            { "path": "reasons", "op": "includes", "value": "shader precision profile implies" }
+            {
+              "path": "anti_detect_browser",
+              "op": "true"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "shader precision profile implies"
+            }
           ]
         },
         {
           "id": "B08-ua-claim",
           "helper": "uaNormalizer",
           "fn": "normalizeUserAgent",
-          "args": [{ "$input": "claimedUA" }],
+          "args": [
+            {
+              "$input": "claimedUA"
+            }
+          ],
           "fields": [
-            { "path": "os", "op": "eq", "value": "Windows" },
-            { "path": "osVersion", "op": "eq", "value": "10" }
+            {
+              "path": "os",
+              "op": "eq",
+              "value": "Windows"
+            },
+            {
+              "path": "osVersion",
+              "op": "eq",
+              "value": "10"
+            }
           ]
         }
       ]
@@ -542,42 +1081,94 @@
           "id": "B09-noise-raw",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "noiseNoHardening" }],
+          "args": [
+            {
+              "$input": "noiseNoHardening"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "true" },
-            { "path": "tampering_confidence", "op": "eq", "value": "medium" },
-            { "path": "anomaly_score", "op": "gt", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "true"
+            },
+            {
+              "path": "tampering_confidence",
+              "op": "eq",
+              "value": "medium"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "gt",
+              "value": 0
+            }
           ]
         },
         {
           "id": "B09-noise-suppressed",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "noiseHardened" }],
+          "args": [
+            {
+              "$input": "noiseHardened"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "false" },
-            { "path": "anomaly_score", "op": "eq", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "false"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "eq",
+              "value": 0
+            }
           ]
         },
         {
           "id": "B09-automation-decoupled",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "automationOnly" }],
+          "args": [
+            {
+              "$input": "automationOnly"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "false" },
-            { "path": "anomaly_score", "op": "gt", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "false"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "gt",
+              "value": 0
+            }
           ]
         },
         {
           "id": "B09-reduced-entropy-abstains",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "reducedOneCorroboration" }],
+          "args": [
+            {
+              "$input": "reducedOneCorroboration"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "false" },
-            { "path": "signatures", "op": "includes", "value": "reduced-entropy" },
-            { "path": "confidence", "op": "eq", "value": "low" }
+            {
+              "path": "privacy_settings",
+              "op": "false"
+            },
+            {
+              "path": "signatures",
+              "op": "includes",
+              "value": "reduced-entropy"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "low"
+            }
           ]
         }
       ]
@@ -587,10 +1178,22 @@
       "name": "Privacy hardened",
       "scenario": "privacy_hardened",
       "input": {
-        "brave": { "braveNavigator": true, "braveShields": true },
-        "rfp": { "firefoxRfpUtc": true, "firefoxRfpRoundedViewport": true },
-        "tor": { "torExit": true, "torLetterboxing": true },
-        "safariContradiction": { "safariAfp": true, "contradictionEvidence": true },
+        "brave": {
+          "braveNavigator": true,
+          "braveShields": true
+        },
+        "rfp": {
+          "firefoxRfpUtc": true,
+          "firefoxRfpRoundedViewport": true
+        },
+        "tor": {
+          "torExit": true,
+          "torLetterboxing": true
+        },
+        "safariContradiction": {
+          "safariAfp": true,
+          "contradictionEvidence": true
+        },
         "hardenedNoise": {
           "audioSilentBufferNonZero": true,
           "iframeStealthTrap": true,
@@ -602,56 +1205,131 @@
           "id": "B10-brave",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "brave" }],
+          "args": [
+            {
+              "$input": "brave"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "true" },
-            { "path": "privacy_hardened", "op": "true" },
-            { "path": "suppressAntiDetectPenalty", "op": "true" },
-            { "path": "confidence", "op": "eq", "value": "high" },
-            { "path": "signatures", "op": "includes", "value": "brave-navigator" }
+            {
+              "path": "privacy_settings",
+              "op": "true"
+            },
+            {
+              "path": "privacy_hardened",
+              "op": "true"
+            },
+            {
+              "path": "suppressAntiDetectPenalty",
+              "op": "true"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            },
+            {
+              "path": "signatures",
+              "op": "includes",
+              "value": "brave-navigator"
+            }
           ]
         },
         {
           "id": "B10-rfp",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "rfp" }],
+          "args": [
+            {
+              "$input": "rfp"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "true" },
-            { "path": "confidence", "op": "eq", "value": "high" },
-            { "path": "signatures", "op": "includes", "value": "firefox-rfp-utc" }
+            {
+              "path": "privacy_settings",
+              "op": "true"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            },
+            {
+              "path": "signatures",
+              "op": "includes",
+              "value": "firefox-rfp-utc"
+            }
           ]
         },
         {
           "id": "B10-tor",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "tor" }],
+          "args": [
+            {
+              "$input": "tor"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "true" },
-            { "path": "signatures", "op": "includes", "value": "tor-letterboxing" }
+            {
+              "path": "privacy_settings",
+              "op": "true"
+            },
+            {
+              "path": "signatures",
+              "op": "includes",
+              "value": "tor-letterboxing"
+            }
           ]
         },
         {
           "id": "B10-contradiction-withholds",
           "helper": "privacySignatures",
           "fn": "resolvePrivacySignatures",
-          "args": [{ "$input": "safariContradiction" }],
+          "args": [
+            {
+              "$input": "safariContradiction"
+            }
+          ],
           "fields": [
-            { "path": "privacy_settings", "op": "true" },
-            { "path": "privacy_hardened", "op": "false" },
-            { "path": "suppressAntiDetectPenalty", "op": "false" },
-            { "path": "confidence", "op": "eq", "value": "low" }
+            {
+              "path": "privacy_settings",
+              "op": "true"
+            },
+            {
+              "path": "privacy_hardened",
+              "op": "false"
+            },
+            {
+              "path": "suppressAntiDetectPenalty",
+              "op": "false"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "low"
+            }
           ]
         },
         {
           "id": "B10-hardened-noise",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "hardenedNoise" }],
+          "args": [
+            {
+              "$input": "hardenedNoise"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "false" },
-            { "path": "anomaly_score", "op": "eq", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "false"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "eq",
+              "value": 0
+            }
           ]
         }
       ]
@@ -667,39 +1345,84 @@
           "ipCountry": "SG",
           "publicVpn": true
         },
-        "vpnOnly": { "vpn": true }
+        "vpnOnly": {
+          "vpn": true
+        }
       },
       "expected": [
         {
           "id": "B11-tz-mismatch",
           "helper": "vpnMethods",
           "fn": "resolveVpnMethods",
-          "args": [{ "$input": "tzMismatch" }],
+          "args": [
+            {
+              "$input": "tzMismatch"
+            }
+          ],
           "fields": [
-            { "path": "timezone_mismatch", "op": "true" },
-            { "path": "public_vpn", "op": "true" },
-            { "path": "origin_country", "op": "eq", "value": "SG" },
-            { "path": "reasons", "op": "includes", "value": "canonical identities differ" }
+            {
+              "path": "timezone_mismatch",
+              "op": "true"
+            },
+            {
+              "path": "public_vpn",
+              "op": "true"
+            },
+            {
+              "path": "origin_country",
+              "op": "eq",
+              "value": "SG"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "canonical identities differ"
+            }
           ]
         },
         {
           "id": "B11-vpn-unknown-type",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "vpnOnly" }],
+          "args": [
+            {
+              "$input": "vpnOnly"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "true" },
-            { "path": "proxy_type", "op": "null" },
-            { "path": "confidence", "op": "eq", "value": "medium" }
+            {
+              "path": "proxy",
+              "op": "true"
+            },
+            {
+              "path": "proxy_type",
+              "op": "null"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "medium"
+            }
           ]
         },
         {
           "id": "B11-parity-divergence",
           "helper": "vpnMethods",
           "fn": "vpnMethodsParityIssue",
-          "args": [{ "timezone_mismatch": false }, { "$result": "B11-tz-mismatch" }],
+          "args": [
+            {
+              "timezone_mismatch": false
+            },
+            {
+              "$result": "B11-tz-mismatch"
+            }
+          ],
           "fields": [
-            { "path": "", "op": "includes", "value": "timezone_mismatch: existing=false resolved=true" }
+            {
+              "path": "",
+              "op": "includes",
+              "value": "timezone_mismatch: existing=false resolved=true"
+            }
           ]
         }
       ]
@@ -714,54 +1437,105 @@
           "ipTimezone": "Asia/Kolkata",
           "ipCountry": "IN"
         },
-        "unresolved": { "browserTimezone": "Asia/Calcutta", "ipTimezone": null },
+        "unresolved": {
+          "browserTimezone": "Asia/Calcutta",
+          "ipTimezone": null
+        },
         "invalidCountry": {
           "browserTimezone": "Asia/Tokyo",
           "ipTimezone": "Asia/Tokyo",
           "ipCountry": "XX"
         },
-        "ispOnly": { "asnType": "isp" }
+        "ispOnly": {
+          "asnType": "isp"
+        }
       },
       "expected": [
         {
           "id": "B12-alias",
           "helper": "vpnMethods",
           "fn": "resolveVpnMethods",
-          "args": [{ "$input": "alias" }],
+          "args": [
+            {
+              "$input": "alias"
+            }
+          ],
           "fields": [
-            { "path": "timezone_mismatch", "op": "false" },
-            { "path": "origin_country", "op": "eq", "value": "IN" },
-            { "path": "reasons", "op": "includes", "value": "same canonical identity" }
+            {
+              "path": "timezone_mismatch",
+              "op": "false"
+            },
+            {
+              "path": "origin_country",
+              "op": "eq",
+              "value": "IN"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "same canonical identity"
+            }
           ]
         },
         {
           "id": "B12-unresolved",
           "helper": "vpnMethods",
           "fn": "resolveVpnMethods",
-          "args": [{ "$input": "unresolved" }],
+          "args": [
+            {
+              "$input": "unresolved"
+            }
+          ],
           "fields": [
-            { "path": "timezone_mismatch", "op": "false" },
-            { "path": "reasons", "op": "includes", "value": "unresolved timezone side" }
+            {
+              "path": "timezone_mismatch",
+              "op": "false"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "unresolved timezone side"
+            }
           ]
         },
         {
           "id": "B12-no-invented-country",
           "helper": "vpnMethods",
           "fn": "resolveVpnMethods",
-          "args": [{ "$input": "invalidCountry" }],
+          "args": [
+            {
+              "$input": "invalidCountry"
+            }
+          ],
           "fields": [
-            { "path": "timezone_mismatch", "op": "false" },
-            { "path": "origin_country", "op": "null" }
+            {
+              "path": "timezone_mismatch",
+              "op": "false"
+            },
+            {
+              "path": "origin_country",
+              "op": "null"
+            }
           ]
         },
         {
           "id": "B12-isp-not-proxy",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "ispOnly" }],
+          "args": [
+            {
+              "$input": "ispOnly"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "false" },
-            { "path": "proxy_type", "op": "null" }
+            {
+              "path": "proxy",
+              "op": "false"
+            },
+            {
+              "path": "proxy_type",
+              "op": "null"
+            }
           ]
         }
       ]
@@ -776,58 +1550,132 @@
           "asnType": "datacenter",
           "asn": 16509
         },
-        "residential": { "knownProxyPrefix": true },
-        "bareVpn": { "vpn": true }
+        "residential": {
+          "knownProxyPrefix": true
+        },
+        "bareVpn": {
+          "vpn": true
+        }
       },
       "expected": [
         {
           "id": "B13-datacenter",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "datacenter" }],
+          "args": [
+            {
+              "$input": "datacenter"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "true" },
-            { "path": "proxy_type", "op": "eq", "value": "data_center" },
-            { "path": "confidence", "op": "eq", "value": "high" },
-            { "path": "reason", "op": "matches", "value": "ASN 16509" }
+            {
+              "path": "proxy",
+              "op": "true"
+            },
+            {
+              "path": "proxy_type",
+              "op": "eq",
+              "value": "data_center"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "ASN 16509"
+            }
           ]
         },
         {
           "id": "B13-residential",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "residential" }],
+          "args": [
+            {
+              "$input": "residential"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "true" },
-            { "path": "proxy_type", "op": "eq", "value": "residential" },
-            { "path": "confidence", "op": "eq", "value": "high" }
+            {
+              "path": "proxy",
+              "op": "true"
+            },
+            {
+              "path": "proxy_type",
+              "op": "eq",
+              "value": "residential"
+            },
+            {
+              "path": "confidence",
+              "op": "eq",
+              "value": "high"
+            }
           ]
         },
         {
           "id": "B13-vpn-unknown",
           "helper": "proxyTruth",
           "fn": "resolveProxyDetails",
-          "args": [{ "$input": "bareVpn" }],
+          "args": [
+            {
+              "$input": "bareVpn"
+            }
+          ],
           "fields": [
-            { "path": "proxy", "op": "true" },
-            { "path": "proxy_type", "op": "null" }
+            {
+              "path": "proxy",
+              "op": "true"
+            },
+            {
+              "path": "proxy_type",
+              "op": "null"
+            }
           ]
         },
         {
           "id": "B13-parity-divergence",
           "helper": "proxyTruth",
           "fn": "proxyDetailsParityIssue",
-          "args": [{ "proxy": false, "proxy_type": "datacenter" }, { "$result": "B13-datacenter" }],
+          "args": [
+            {
+              "proxy": false,
+              "proxy_type": "datacenter"
+            },
+            {
+              "$result": "B13-datacenter"
+            }
+          ],
           "fields": [
-            { "path": "", "op": "includes", "value": "proxy divergence: existing=false, resolved=true" }
+            {
+              "path": "",
+              "op": "includes",
+              "value": "proxy divergence: existing=false, resolved=true"
+            }
           ]
         },
         {
           "id": "B13-parity-clean",
           "helper": "proxyTruth",
           "fn": "proxyDetailsParityIssue",
-          "args": [{ "proxy": true, "proxy_type": "datacenter" }, { "$result": "B13-datacenter" }],
-          "fields": [{ "path": "", "op": "lengthEq", "value": 0 }]
+          "args": [
+            {
+              "proxy": true,
+              "proxy_type": "datacenter"
+            },
+            {
+              "$result": "B13-datacenter"
+            }
+          ],
+          "fields": [
+            {
+              "path": "",
+              "op": "lengthEq",
+              "value": 0
+            }
+          ]
         }
       ]
     },
@@ -845,8 +1693,14 @@
           "shaderPrecisionProfile": "ANGLE (D3D11) Direct3D"
         },
         "crossScopeLie": {
-          "window": { "ua": "chrome-153", "cores": 8 },
-          "dedicated": { "ua": "firefox-130", "cores": 8 }
+          "window": {
+            "ua": "chrome-153",
+            "cores": 8
+          },
+          "dedicated": {
+            "ua": "firefox-130",
+            "cores": 8
+          }
         }
       },
       "expected": [
@@ -854,32 +1708,73 @@
           "id": "B14-swiftshader-abstains",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "swiftShader" }],
+          "args": [
+            {
+              "$input": "swiftShader"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "false" },
-            { "path": "anomaly_score", "op": "eq", "value": 0 },
-            { "path": "reasons", "op": "lengthEq", "value": 0 }
+            {
+              "path": "anti_detect_browser",
+              "op": "false"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "eq",
+              "value": 0
+            },
+            {
+              "path": "reasons",
+              "op": "lengthEq",
+              "value": 0
+            }
           ]
         },
         {
           "id": "B14-hardware-shader-contradiction",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "hardwareShaderContradiction" }],
+          "args": [
+            {
+              "$input": "hardwareShaderContradiction"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "true" },
-            { "path": "reasons", "op": "includes", "value": "shader precision profile implies" }
+            {
+              "path": "anti_detect_browser",
+              "op": "true"
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "shader precision profile implies"
+            }
           ]
         },
         {
           "id": "B14-cross-scope-lie",
           "helper": "tamperingLies",
           "fn": "resolveTamperingLies",
-          "args": [{ "$input": "crossScopeLie" }],
+          "args": [
+            {
+              "$input": "crossScopeLie"
+            }
+          ],
           "fields": [
-            { "path": "anti_detect_browser", "op": "true" },
-            { "path": "anomaly_score", "op": "gt", "value": 0 },
-            { "path": "reasons", "op": "includes", "value": "cross-scope navigator.userAgent divergence" }
+            {
+              "path": "anti_detect_browser",
+              "op": "true"
+            },
+            {
+              "path": "anomaly_score",
+              "op": "gt",
+              "value": 0
+            },
+            {
+              "path": "reasons",
+              "op": "includes",
+              "value": "cross-scope navigator.userAgent divergence"
+            }
           ]
         }
       ]
@@ -893,98 +1788,224 @@
           "origin": "https://evil.example",
           "clientUrl": "https://intel.example/dashboard"
         },
-        "legacyHeaders": { "clientUrl": "https://intel.example/" },
+        "legacyHeaders": {
+          "clientUrl": "https://intel.example/"
+        },
         "freshTimestamp": 1000000,
         "nowFresh": 1000500,
         "nowStale": 1065001,
         "duplicateNonce": "nonce-abc",
-        "attackRate": { "replayed": 15, "total": 20 },
-        "smallSampleRate": { "replayed": 15, "total": 19 },
+        "attackRate": {
+          "replayed": 15,
+          "total": 20
+        },
+        "smallSampleRate": {
+          "replayed": 15,
+          "total": 19
+        },
         "velocityCounts": {
-          "distinct": { "5_minutes": 100, "1_hour": 500, "24_hours": 10001 },
+          "distinct": {
+            "5_minutes": 100,
+            "1_hour": 500,
+            "24_hours": 10001
+          },
           "events": 999999,
           "ip_events": 1234567
         },
-        "rarityCold": { "frequency14d": 1, "total14d": 199, "observed": true }
+        "rarityCold": {
+          "frequency14d": 1,
+          "total14d": 199,
+          "observed": true
+        }
       },
       "expected": [
         {
           "id": "B15-origin-contradiction",
           "helper": "zeroTrust",
           "fn": "checkStrictOrigin",
-          "args": [{ "$input": "originContradiction" }],
+          "args": [
+            {
+              "$input": "originContradiction"
+            }
+          ],
           "fields": [
-            { "path": "ok", "op": "false" },
-            { "path": "reason", "op": "matches", "value": "contradicts" }
+            {
+              "path": "ok",
+              "op": "false"
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "contradicts"
+            }
           ]
         },
         {
           "id": "B15-origin-legacy",
           "helper": "zeroTrust",
           "fn": "checkStrictOrigin",
-          "args": [{ "$input": "legacyHeaders" }],
+          "args": [
+            {
+              "$input": "legacyHeaders"
+            }
+          ],
           "fields": [
-            { "path": "ok", "op": "true" },
-            { "path": "reason", "op": "matches", "value": "legacy" }
+            {
+              "path": "ok",
+              "op": "true"
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "legacy"
+            }
           ]
         },
         {
           "id": "B15-fresh",
           "helper": "zeroTrust",
           "fn": "replayWindowStatus",
-          "args": [{ "$input": "freshTimestamp" }, { "$input": "nowFresh" }],
+          "args": [
+            {
+              "$input": "freshTimestamp"
+            },
+            {
+              "$input": "nowFresh"
+            }
+          ],
           "fields": [
-            { "path": "fresh", "op": "true" },
-            { "path": "duplicate", "op": "false" }
+            {
+              "path": "fresh",
+              "op": "true"
+            },
+            {
+              "path": "duplicate",
+              "op": "false"
+            }
           ]
         },
         {
           "id": "B15-stale",
           "helper": "zeroTrust",
           "fn": "replayWindowStatus",
-          "args": [{ "$input": "freshTimestamp" }, { "$input": "nowStale" }],
+          "args": [
+            {
+              "$input": "freshTimestamp"
+            },
+            {
+              "$input": "nowStale"
+            }
+          ],
           "fields": [
-            { "path": "fresh", "op": "false" },
-            { "path": "reason", "op": "matches", "value": "stale" }
+            {
+              "path": "fresh",
+              "op": "false"
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "stale"
+            }
           ]
         },
         {
           "id": "B15-replay",
           "helper": "zeroTrust",
           "fn": "replayWindowStatus",
-          "args": [{ "$input": "freshTimestamp" }, { "$input": "nowFresh" }, { "$input": "duplicateNonce" }],
+          "args": [
+            {
+              "$input": "freshTimestamp"
+            },
+            {
+              "$input": "nowFresh"
+            },
+            {
+              "$input": "duplicateNonce"
+            }
+          ],
           "fields": [
-            { "path": "fresh", "op": "true" },
-            { "path": "duplicate", "op": "true" },
-            { "path": "reason", "op": "matches", "value": "duplicate nonce" }
+            {
+              "path": "fresh",
+              "op": "true"
+            },
+            {
+              "path": "duplicate",
+              "op": "true"
+            },
+            {
+              "path": "reason",
+              "op": "matches",
+              "value": "duplicate nonce"
+            }
           ]
         },
         {
           "id": "B15-rate-attack",
           "helper": "zeroTrust",
           "fn": "ipReplayRate",
-          "args": [{ "$input": "attackRate.replayed" }, { "$input": "attackRate.total" }],
+          "args": [
+            {
+              "$input": "attackRate.replayed"
+            },
+            {
+              "$input": "attackRate.total"
+            }
+          ],
           "fields": [
-            { "path": "attack_source", "op": "true" },
-            { "path": "ratio", "op": "eq", "value": 0.75 }
+            {
+              "path": "attack_source",
+              "op": "true"
+            },
+            {
+              "path": "ratio",
+              "op": "eq",
+              "value": 0.75
+            }
           ]
         },
         {
           "id": "B15-rate-small-sample",
           "helper": "zeroTrust",
           "fn": "ipReplayRate",
-          "args": [{ "$input": "smallSampleRate.replayed" }, { "$input": "smallSampleRate.total" }],
-          "fields": [{ "path": "attack_source", "op": "false" }]
+          "args": [
+            {
+              "$input": "smallSampleRate.replayed"
+            },
+            {
+              "$input": "smallSampleRate.total"
+            }
+          ],
+          "fields": [
+            {
+              "path": "attack_source",
+              "op": "false"
+            }
+          ]
         },
         {
           "id": "B15-velocity-cap",
           "helper": "velocityThresholds",
           "fn": "velocityCap",
-          "args": [{ "$input": "velocityCounts" }],
+          "args": [
+            {
+              "$input": "velocityCounts"
+            }
+          ],
           "fields": [
-            { "path": "omitShortWindows", "op": "true" },
-            { "path": "capped24h", "op": "eq", "value": 10000 },
-            { "path": "eventsExact", "op": "eq", "value": 999999 }
+            {
+              "path": "omitShortWindows",
+              "op": "true"
+            },
+            {
+              "path": "capped24h",
+              "op": "eq",
+              "value": 10000
+            },
+            {
+              "path": "eventsExact",
+              "op": "eq",
+              "value": 999999
+            }
           ]
         },
         {
@@ -992,13 +2013,26 @@
           "helper": "velocityThresholds",
           "fn": "rarityBucket",
           "args": [
-            { "$input": "rarityCold.frequency14d" },
-            { "$input": "rarityCold.total14d" },
-            { "$input": "rarityCold.observed" }
+            {
+              "$input": "rarityCold.frequency14d"
+            },
+            {
+              "$input": "rarityCold.total14d"
+            },
+            {
+              "$input": "rarityCold.observed"
+            }
           ],
           "fields": [
-            { "path": "bucket", "op": "eq", "value": "insufficient_data" },
-            { "path": "rare", "op": "false" }
+            {
+              "path": "bucket",
+              "op": "eq",
+              "value": "insufficient_data"
+            },
+            {
+              "path": "rare",
+              "op": "false"
+            }
           ]
         }
       ]

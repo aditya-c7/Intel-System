@@ -33,6 +33,10 @@ import {
   SWIFTSHADER_LABEL,
   confidenceLabelOrNull,
   gpuTruthIsVerified,
+  canonicalAgentSpoofed,
+  canonicalAgentVerified,
+  canonicalVerdictTile,
+  sanitizeVerdictTier,
 } from './components/canonical';
 import {
   Copy,
@@ -122,22 +126,6 @@ function osHintFromGpuRenderer(value: unknown): string | null {
 /** Never let a server-side "verified" claim survive on the displayed OS string. */
 function stripVerifiedSuffix(value: string | null | undefined): string {
   return (value || '').replace(/\s*\(verified\)\s*$/i, '').trim();
-}
-
-/**
- * A "Verified Automation" tier is only honest when the named agent identity itself carries
- * verification (verified/signed). A UA-only claim — e.g. `Unverified · GPTBot` whose identity
- * is `unknown` — must never sit beside a verified tier, so downgrade it to an explicit
- * unverified-claim label. All other tiers (tampered, human, passive) are left untouched.
- */
-function sanitizeVerdictTier(
-  tier: string | null | undefined,
-  agentIdentity: string | null | undefined
-): string | null {
-  const identity = (agentIdentity || '').trim().toLowerCase();
-  const verified = identity === 'verified' || identity === 'signed';
-  if (tier === 'Verified Automation' && !verified) return 'Unverified Automation Claim';
-  return tier ?? null;
 }
 
 /** Module-level reader for the Worker's server-rendered JSON verdict (runs once at import). */
@@ -466,16 +454,26 @@ function toneFromServerRiskLabel(label: string | null | undefined): SignalTone {
 /**
  * Converts one server-computed Smart Signal into the shared tile model, preserving the
  * server's exact status wording and out-of-10 rating line.
+ *
+ * The bot tile is verdict-bearing: its legacy `smartSignals.bot` status/detail strings
+ * ("Verified Human", "Verified human interactive session") are mirrors of an older verdict
+ * and are rebound to `canonicalVerdictTile` (the canonical `verdict_tier` + bot fields)
+ * whenever the payload carries one, so the card can never disagree with the canonical tier.
  */
-function smartSignalToRow(signal: SmartSignal, incognito?: IncognitoVerdict): SignalRowModel {
+function smartSignalToRow(
+  signal: SmartSignal,
+  incognito?: IncognitoVerdict,
+  botVerdict?: { status: string; caption: string } | null
+): SignalRowModel {
   // Incognito is the one tile whose raw server status must be mapped onto the canonical
   // verdict instead of echoed: a stale "Standard Window" status must never read
   // "Not detected" when the server's boolean says private. Ratings are NEVER mapped: the
   // incognito tile mirrors `signal.scoreOutOf10` / `signal.riskLabel` verbatim, without the
   // old verdict-derived 3/0 overwrite.
   const verdict = signal.id === 'incognito' ? incognito : undefined;
-  const statusLabel = verdict?.status ?? signal.status;
-  const caption = verdict?.detail ?? signal.detail;
+  const botTile = signal.id === 'bot' ? botVerdict : undefined;
+  const statusLabel = botTile?.status ?? verdict?.status ?? signal.status;
+  const caption = botTile?.caption ?? verdict?.detail ?? signal.detail;
   const riskScore =
     typeof signal.scoreOutOf10 === 'number' && Number.isFinite(signal.scoreOutOf10)
       ? signal.scoreOutOf10
@@ -562,11 +560,12 @@ const GENERIC_BOT_STATUSES = new Set([
 function buildSignalRows(
   serverSignals?: SmartSignals | null,
   exactBotName?: string | null,
-  incognito?: IncognitoVerdict
+  incognito?: IncognitoVerdict,
+  botVerdict?: { status: string; caption: string } | null
 ): SignalRowModel[] {
   const rows: SignalRowModel[] = serverSignals
     ? [serverSignals.incognito, serverSignals.bot, serverSignals.vpn, serverSignals.vm].map(
-        (signal) => smartSignalToRow(signal, incognito)
+        (signal) => smartSignalToRow(signal, incognito, botVerdict)
       )
     : UNAVAILABLE_CARD_TITLES.map((title) => ({
         key: title,
@@ -1331,7 +1330,15 @@ export default function App() {
   // One server-canonical incognito verdict feeds the core grid, the Smart Signals grid, the
   // title chip and the Event JSON, so none of those surfaces can disagree with the server.
   const incognitoVerdict = useMemo(() => resolveIncognitoVerdict(data), [data]);
-  const signalRows = buildSignalRows(serverSmartSignals, exactBotName, incognitoVerdict);
+  // The bot card's single verdict source: the canonical verdict tier + bot fields win over
+  // the legacy smartSignals.bot status/detail mirrors whenever the envelope carries them.
+  const botVerdictTile = canonicalVerdictTile(canonical);
+  const signalRows = buildSignalRows(
+    serverSmartSignals,
+    exactBotName,
+    incognitoVerdict,
+    botVerdictTile
+  );
 
   // The headline risk is the server-canonical 0..10 ledger value and its tier — never a
   // client-normalized legacy suspectScore. A missing score10 mirror stays "Risk unavailable":
@@ -1371,7 +1378,10 @@ export default function App() {
     botType: displayBotType,
     agentId: data?.securitySignals.aiAgent?.agentId ?? initialVerdict?.botType ?? null,
     agentName: data?.securitySignals.aiAgent?.agentName ?? exactBotName ?? null,
-    agentVerified: Boolean(data?.securitySignals.aiAgent?.verified),
+    // Verification proof comes from the canonical axis first; the legacy aiAgent mirror is
+    // only a fallback. A spoofed identity claim can never resolve to a verified pill.
+    agentVerified: canonicalAgentVerified(canonical) || Boolean(data?.securitySignals.aiAgent?.verified),
+    agentSpoofed: canonicalAgentSpoofed(canonical),
     // The raw request UA is what the shared agent registry matches for exact pill labels.
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
   });
@@ -1426,17 +1436,26 @@ export default function App() {
           category: data.bot_info?.category ?? eventBotType ?? 'crawler',
           provider: data.bot_info?.provider ?? initialVerdict?.provider ?? 'Unknown',
           name: exactBotName,
-          identity: data.bot_info?.identity ?? eventBotIdentity,
+          // Canonical identity proof wins; the response-root bot_info mirror is a fallback.
+          identity: canonical.bot_info?.identity ?? data.bot_info?.identity ?? eventBotIdentity,
         }
       : s.aiAgent?.detected
       ? {
           category: 'ai_agent',
           provider: s.aiAgent.operator || 'Unknown',
           name: s.aiAgent.agentName,
-          identity: s.aiAgent.verified ? 'verified' : 'unknown',
+          identity: (canonical.aiAgent ?? s.aiAgent).verified ? 'verified' : 'unknown',
         }
       : null;
-    const eventVerdictTier = sanitizeVerdictTier(canonical.verdictTier, eventBotInfo?.identity);
+    // The verdict tier is sanitized against the CANONICAL identity proof first (a spoofed
+    // bot_info can never sit beside a "Verified Automation" tier); the mirrors assembled
+    // above are fallbacks for legacy payloads only.
+    const eventAgentIdentity =
+      canonical.bot_info?.identity ??
+      (canonical.aiAgent ? (canonical.aiAgent.verified ? 'verified' : 'unknown') : null) ??
+      eventBotInfo?.identity ??
+      null;
+    const eventVerdictTier = sanitizeVerdictTier(canonical.verdictTier, eventAgentIdentity);
     const vmVerdict = resolveVmVerdict(data);
     // Optional silicon-truth fields are additive: older responses simply omit them.
     const hw = (data.hardwareSignals ?? {}) as unknown as Record<string, unknown>;

@@ -5,8 +5,11 @@
  *
  *   - hardware fingerprint: ONLY hardware-bound families. Stable across
  *     Chrome/Safari/Firefox/Brave on the same machine ("Benny the Doorman"
- *     hardware-vs-engine tagging): webgl_gpu_identity, platform, timezone,
- *     fonts, media_devices, architecture — 6 hardware families.
+ *     hardware-vs-engine tagging): webgl_gpu_identity, timezone, fonts,
+ *     media_devices — 4 hardware families. Re-basis v2 removed the spoofable
+ *     platform + architecture families (navigator.hardwareConcurrency,
+ *     deviceMemory, platform getters) and screen width/height from the
+ *     hardware digest and every SimHash input.
  *   - browser fingerprint: all engine-bound families (what the engine does,
  *     not what the hardware is): audio, audio_base_latency, canvas,
  *     webgl_params/extensions/precisions, font_preferences, emoji (css_probe
@@ -14,9 +17,9 @@
  *     apple_pay, screen_frame — the ~20 engine families.
  *
  * Note: the blueprint folds screen geometry into the hardware digest (Benny
- * tags `screen` as engine-bound); we follow the blueprint and document the
- * divergence. Platform/architecture values are read from navigator at digest
- * time (UA strings never leave the client — only the digest does).
+ * tags `screen` as engine-bound); the re-basis keeps only display capability
+ * (colorDepth/pixelRatio/maxTouchPoints) there and documents the divergence.
+ * UA strings never leave the client — only the digests do.
  */
 
 import { getCanvasFingerprint } from './canvas';
@@ -602,40 +605,11 @@ export async function collectAllSignals(opts?: CollectAllOptions): Promise<Colle
   };
 }
 
-function readUADataPlatform(): Record<string, string | boolean | number | null> {
-  const uaData = (navigator as Navigator & { userAgentData?: { platform?: string; architecture?: string; bitness?: string; mobile?: boolean } })
-    .userAgentData;
-  return {
-    navigatorPlatform: typeof navigator.platform === 'string' && navigator.platform.length > 0 ? navigator.platform : null,
-    uaDataPlatform: uaData?.platform ?? null,
-    uaDataArchitecture: uaData?.architecture ?? null,
-    uaDataBitness: uaData?.bitness ?? null,
-    uaDataMobile: uaData?.mobile ?? null,
-  };
-}
-
 function readScreenFrame(): Record<string, number | null> {
+  // Re-basis v2: availWidth/availHeight and outerWidth/outerHeight are removed from every
+  // digest and SimHash input (spoofable getters / window-chrome state, S15/S04/S05). Only
+  // the engine-bound inner viewport survives, in the browser digest exclusively.
   const frame: Record<string, number | null> = {};
-  try {
-    frame.availWidth = typeof screen.availWidth === 'number' ? screen.availWidth : null;
-  } catch {
-    frame.availWidth = null;
-  }
-  try {
-    frame.availHeight = typeof screen.availHeight === 'number' ? screen.availHeight : null;
-  } catch {
-    frame.availHeight = null;
-  }
-  try {
-    frame.outerWidth = typeof window.outerWidth === 'number' ? window.outerWidth : null;
-  } catch {
-    frame.outerWidth = null;
-  }
-  try {
-    frame.outerHeight = typeof window.outerHeight === 'number' ? window.outerHeight : null;
-  } catch {
-    frame.outerHeight = null;
-  }
   try {
     frame.innerWidth = typeof window.innerWidth === 'number' ? window.innerWidth : null;
   } catch {
@@ -650,31 +624,37 @@ function readScreenFrame(): Record<string, number | null> {
 }
 
 /**
- * HARDWARE-BOUND digest (32-char hex) over 6 families — stable across
- * browsers on the same machine:
+ * HARDWARE-BOUND digest (32-char hex) — re-basis v2. Stable across browsers on
+ * the same machine and UNCHANGED by phone emulation that fakes navigator
+ * getters.
  *
+ * REMOVED (v2, spoofable under emulation / privacy tooling — S15/S04/S05):
+ *   - platform family (navigator.platform + UA-CH platform/architecture/
+ *     bitness/mobile — trivially forged getters)
+ *   - architecture family (navigator.hardwareConcurrency + navigator.deviceMemory
+ *     — fake getters polluted the hash)
+ *   - screen width/height from the media_devices envelope (window geometry is
+ *     not machine identity)
+ *
+ * KEPT / ANCHORED (4 families):
  *  1. webgl_gpu_identity — normalized GPU model + invariant limits
  *     (max texture/cubemap/renderbuffer sizes, viewport dims, 3D texture
- *     size, array texture layers, aliased point size range)
- *  2. platform           — navigator.platform + UA-CH platform/architecture/
- *     bitness/mobile (read at digest time; never transported raw)
- *  3. architecture       — hardwareConcurrency (cores) + deviceMemory
- *  4. timezone           — IANA timezone + minutes offset
- *  5. fonts              — sorted installed-font list
- *  6. media_devices      — device counts + screen geometry/colorDepth/
- *     maxTouchPoints (blueprint folds screen into hardware; Benny tags it
- *     engine-bound — divergence documented)
+ *     size, array texture layers, aliased point size range); the WebGL
+ *     shaderPrecisionProfile stays anchored in the engine-bound digest
+ *  2. timezone           — IANA timezone + minutes offset
+ *  3. fonts              — sorted installed-font list (font metrics hash)
+ *  4. media_devices      — device counts + display capability only
+ *     (colorDepth/pixelRatio/maxTouchPoints; width/height removed)
+ *
+ * Downstream effect (approved one-time rotation): every stored hardware_id
+ * computed with the removed fields rotates exactly once when clients ship this
+ * digest; identity resolution treats the unseen hash as an honest cold start.
  */
 export function computeHardwareFingerprint(signals: CollectedSignals): string {
   const payload = {
     webgl_gpu_identity: {
       normalizedGpu: signals.webglGpuIdentity.normalizedGpu,
       invariantLimits: signals.webglGpuIdentity.invariantLimits,
-    },
-    platform: readUADataPlatform(),
-    architecture: {
-      hardwareConcurrency: signals.systemEntropy.hardwareConcurrency,
-      deviceMemory: signals.systemEntropy.deviceMemory,
     },
     timezone: {
       timezone: signals.systemEntropy.timezone,
@@ -685,7 +665,13 @@ export function computeHardwareFingerprint(signals: CollectedSignals): string {
     },
     media_devices: {
       counts: signals.systemEntropy.mediaDeviceCounts,
-      screen: signals.systemEntropy.screen,
+      // Display capability only: width/height are engine/window state, not
+      // machine identity, and are excluded from the re-basis.
+      screen: {
+        colorDepth: signals.systemEntropy.screen.colorDepth,
+        pixelRatio: signals.systemEntropy.screen.pixelRatio,
+        maxTouchPoints: signals.systemEntropy.screen.maxTouchPoints,
+      },
     },
   };
   return stableHash32(stableStringify(payload));
@@ -700,7 +686,8 @@ export function computeHardwareFingerprint(signals: CollectedSignals): string {
  *  extension parameters, masked vendor/renderer strings, audio sum + static
  *  ranges + base latency, font preference widths, emoji rect, math values,
  *  error-stack engine, speech voices count, storage quota, apple pay,
- *  screen frame (avail/outer/inner geometry at digest time).
+ *  screen frame (engine-bound inner viewport only — avail/outer geometry was
+ *  removed from all digest + SimHash inputs in the v2 re-basis).
  */
 export function computeBrowserFingerprint(signals: CollectedSignals): string {
   const payload = {
