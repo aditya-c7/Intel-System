@@ -17892,7 +17892,7 @@ function prefixesFromNormalizedFeed(normalized, sourceId) {
 dotenv.config();
 var PORT = Number(process.env.PORT) || 3e3;
 function resolveBuildSha() {
-  const fromEnv = true ? "bc721b6dbb712b98c2213c2be18e4318b70aa9a0".trim() : "";
+  const fromEnv = typeof process.env.GIT_SHA === "string" ? process.env.GIT_SHA.trim() : "";
   if (/^[0-9a-f]{7,40}$/i.test(fromEnv)) return fromEnv.toLowerCase();
   try {
     const gitDir = path.join(process.cwd(), ".git");
