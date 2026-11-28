@@ -53,6 +53,14 @@ export interface EdgeGeoHeaders {
   /** Cloudflare reports `T1` for requests that arrive over the Tor network. */
   isTorNetwork: boolean;
   /**
+   * Build-time net-intel bitmask from the sealed edge payload (worker `netFlagSeal`):
+   * VPN=1, DC=2, PROXY=4, TOR=8, BAD_IP=16. `null` = the IP was unlisted / no data —
+   * never treated as "clean", only as unknown.
+   */
+  netFlags: number | null;
+  /** Comma-joined feed provenance for `netFlags` (empty when unsealed). */
+  netFlagsSources: string;
+  /**
    * True ONLY when `x-intel-edge-geo` carried a signature that the caller-supplied verifier
    * accepted. A raw platform header (Vercel / Cloudflare) or an unverified signed header is
    * always false: `trusted` is the single flag downstream code must gate any verification
@@ -235,6 +243,18 @@ function parseLng(raw: string): number | null {
   return Number.isFinite(value) && Math.abs(value) <= 180 ? value : null;
 }
 
+/**
+ * Parses the sealed `netFlags` bitmask (VPN=1, DC=2, PROXY=4, TOR=8, BAD_IP=16).
+ * Accepts a numeric string or a plain number; `0` is a VALID value (the IP is
+ * known-unlisted) and is preserved — only absent/malformed input yields null.
+ */
+function parseNetFlags(raw: string | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const value = typeof raw === 'number' ? raw : Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isInteger(value) || value < 0 || value > 31) return null;
+  return value;
+}
+
 /** Country codes that are sentinels rather than real ISO countries. */
 function normalizeCountryCode(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
@@ -320,6 +340,10 @@ interface EdgeGeoPayload {
   accuracy_radius?: string | number;
   /** Routed BGP prefix (Team Cymru / registry), when supplied. */
   asnNetwork?: string;
+  /** Compiled net-intel bitmask sealed by the Worker (VPN=1 DC=2 PROXY=4 TOR=8 BAD_IP=16). */
+  netFlags?: string | number;
+  /** Comma-joined feed provenance for netFlags. */
+  netFlagsSources?: string;
   asn_network?: string;
   colo?: string;
 }
@@ -474,6 +498,8 @@ function unverifiedEdgeGeo(): EdgeGeoHeaders {
     continent: '',
     accuracyRadius: null,
     asnNetwork: '',
+    netFlags: null,
+    netFlagsSources: '',
     isTorNetwork: false,
     trusted: false,
     source: 'unverified',
@@ -549,6 +575,8 @@ export function readEdgeGeoHeaders(
         accuracyRadius,
         asnNetwork,
         isTorNetwork,
+        netFlags: parseNetFlags(payloadText(signedPayload, 'netFlags')),
+        netFlagsSources: payloadText(signedPayload, 'netFlagsSources'),
         trusted: true,
         source: 'cloudflare',
       };
@@ -633,6 +661,10 @@ export function readEdgeGeoHeaders(
     accuracyRadius,
     asnNetwork,
     isTorNetwork,
+    // Raw platform headers (Vercel / Cloudflare direct) never carry the compiled
+    // net-intel table — only the Worker's sealed payload does. Honest null here.
+    netFlags: null,
+    netFlagsSources: '',
     trusted: false,
     source,
   };

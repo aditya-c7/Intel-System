@@ -12,6 +12,69 @@ export type RttTransport = 'quic' | 'tcp' | 'unknown';
 export type RttStatus = 'measured' | 'no-data' | 'invalid';
 export type RecencyBucket = 'fresh' | 'recent' | 'aged' | 'stale' | 'unknown';
 
+/* -------------------------------------------------------------------------- */
+/* Build-time CIDR network flags (compiled by scripts/build-net-intel.mjs)     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Flag bits for the build-time CIDR table (src/lib/netIntelTable.ts). These constants are
+ * the single source of truth: the generated table re-exports them, the Worker seals them
+ * as `netFlags` in x-intel-edge-geo, and the shadow resolvers consume them via the
+ * additive `networkFlags` inputs. Never re-derive the bits locally.
+ *
+ * `flags === 0` means "unlisted / no data" — it is NEVER a "verified clean" claim.
+ */
+export const NET_FLAG_VPN = 1;
+export const NET_FLAG_DATACENTER = 2;
+/** Reserved for a future dedicated proxy feed; no current feed sets it. */
+export const NET_FLAG_PROXY = 4;
+export const NET_FLAG_TOR = 8;
+export const NET_FLAG_BAD_IP = 16;
+
+export interface NetFlagsDescription {
+  /** The usable flag value (0 for absent / malformed input). */
+  flags: number;
+  vpn: boolean;
+  datacenter: boolean;
+  proxy: boolean;
+  tor: boolean;
+  bad_ip: boolean;
+  /** Honest human labels for each set bit, fixed order; empty when nothing is set. */
+  labels: string[];
+  /** True when at least one flag bit is set. */
+  annotated: boolean;
+}
+
+/** Coerce an untrusted flags value into a usable non-negative integer (0 otherwise). */
+export function usableNetFlags(value: unknown): number {
+  try {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) return 0;
+    return value;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Describe a `netFlags` bitmask as booleans + honest labels. Labels deliberately never
+ * claim "residential": a CIDR flag is hosting/tunnel/blocklist evidence only. Pure, total.
+ */
+export function describeNetFlags(value: unknown): NetFlagsDescription {
+  const flags = usableNetFlags(value);
+  const vpn = (flags & NET_FLAG_VPN) !== 0;
+  const datacenter = (flags & NET_FLAG_DATACENTER) !== 0;
+  const proxy = (flags & NET_FLAG_PROXY) !== 0;
+  const tor = (flags & NET_FLAG_TOR) !== 0;
+  const bad_ip = (flags & NET_FLAG_BAD_IP) !== 0;
+  const labels: string[] = [];
+  if (tor) labels.push('tor exit node');
+  if (vpn) labels.push('VPN/public-tunnel CIDR');
+  if (datacenter) labels.push('datacenter/hosting CIDR');
+  if (proxy) labels.push('proxy CIDR');
+  if (bad_ip) labels.push('blocklisted IP (abuse feed)');
+  return { flags, vpn, datacenter, proxy, tor, bad_ip, labels, annotated: flags !== 0 };
+}
+
 export interface NormalizedRtt {
   rtt_ms: number | null;
   rtt_transport: RttTransport;

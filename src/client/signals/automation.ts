@@ -18,6 +18,7 @@
 
 import { getWebglBasics } from './webgl';
 import { errorMessage } from './hash';
+import { detectAutomationTool } from '../../shared/normalization/uaNormalizer';
 import type {
   AutomationCollectArgs,
   AutomationSignals,
@@ -41,6 +42,10 @@ export const REASONS = {
   headlessHeap3digitRounding: 'headless.heap-3digit-rounding',
   headlessFontExactIntegers: 'headless.font-exact-integers',
   headlessSecchMismatch: 'headless.secch-headless-mismatch',
+  // UA/H: a browser persona announcing a command-line automation tool (curl, wget,
+  // python-requests, Go-http-client, ...). No legitimate browser reports these tokens,
+  // so the id lives in the HARD tier of verdict.ts / botVerifier.ts.
+  uaAutomationSignature: 'ua.automation-signature',
   behaviorPointerStale: 'behavior.pointer-stale',
   behaviorZeroPressure: 'behavior.zero-pressure',
   behaviorHiddenInput: 'behavior.hidden-input',
@@ -1091,6 +1096,12 @@ export async function collectAutomationSignals(
 
   try {
     const ua = navigator.userAgent;
+
+    // UA/H: a DOM-bearing client announcing a command-line automation tool is a
+    // deceptive persona (lab scenario S19 — "curl" UA rendered as Unknown, unflagged).
+    // detectAutomationTool is a pure shared normalizer; a null result is the clean path.
+    const automationTool = detectAutomationTool(ua);
+    if (automationTool) reasons.push(REASONS.uaAutomationSignature);
 
     // --- cheap passive checks -------------------------------------------
     if (detectNoSpeechVoices()) {

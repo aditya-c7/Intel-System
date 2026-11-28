@@ -275,6 +275,82 @@ export function confidenceLabelOrNull(value: string | null | undefined): string 
 }
 
 /**
+ * A "Verified Automation" tier is only honest when the named agent identity itself carries
+ * verification (verified/signed). A UA-only claim — e.g. `Unverified · GPTBot` whose identity
+ * is `unknown` — must never sit beside a verified tier, so downgrade it to an explicit
+ * unverified-claim label. All other tiers (tampered, human, passive) are left untouched.
+ */
+export function sanitizeVerdictTier(
+  tier: VerdictTier | string | null | undefined,
+  agentIdentity: string | null | undefined
+): string | null {
+  const identity = (agentIdentity || '').trim().toLowerCase();
+  const verified = identity === 'verified' || identity === 'signed';
+  if (tier === 'Verified Automation' && !verified) return 'Unverified Automation Claim';
+  return tier ?? null;
+}
+
+/**
+ * True only when the payload's verification PROOF — never the UA claim alone — confirms the
+ * agent identity: the canonical `bot_info.identity` grade, a verified `aiAgent` verdict, the
+ * resolved `verifiedAgentId`, a valid Web Bot Auth status or an official-bot feed match.
+ */
+export function canonicalAgentVerified(view: CanonicalView): boolean {
+  const identity = view.bot_info?.identity;
+  return (
+    identity === 'verified' ||
+    identity === 'signed' ||
+    view.aiAgent?.verified === true ||
+    (typeof view.verifiedAgentId === 'string' && view.verifiedAgentId.trim() !== '') ||
+    view.wba_status === 'valid' ||
+    (Array.isArray(view.official_bot_feed_match) && view.official_bot_feed_match.length > 0)
+  );
+}
+
+/** True only when the server's proof says the agent identity claim FAILED verification. */
+export function canonicalAgentSpoofed(view: CanonicalView): boolean {
+  return view.bot_info?.identity === 'spoofed' || view.wba_status === 'invalid';
+}
+
+/**
+ * Gate any "Verified" wording in a bot status / pill label onto the payload's verification
+ * proof. A spoofed identity always relabels the claim as spoofed; a "Verified" label without
+ * server proof is downgraded to "Unverified". Proven labels (and legacy responses without a
+ * canonical envelope — whose label is already the server's own mirror) pass through untouched.
+ */
+export function bindVerifiedStatusLabel(status: string, view: CanonicalView): string {
+  const text = (status || '').trim();
+  if (!text || !view.present) return text;
+  if (canonicalAgentSpoofed(view)) {
+    return /^verified/i.test(text) ? text.replace(/^verified/i, 'Spoofed') : `Spoofed · ${text}`;
+  }
+  if (/verified/i.test(text) && !/human/i.test(text) && !canonicalAgentVerified(view)) {
+    return text.replace(/verified/i, 'Unverified');
+  }
+  return text;
+}
+
+/**
+ * The one canonical Bot / session card model, resolved from the verdict axis. The server's
+ * legacy `smartSignals.bot` status/detail strings ("Verified Human", "Verified human
+ * interactive session") are mirrors of an older verdict; when the payload carries a canonical
+ * `verdict_tier` it WINS, and the legacy mirror stays the fallback only when the tier is
+ * absent. Returns `null` for legacy payloads so callers keep their server mirror untouched.
+ */
+export function canonicalVerdictTile(
+  view: CanonicalView
+): { status: string; caption: string } | null {
+  const tier = sanitizeVerdictTier(view.verdictTier, view.bot_info?.identity);
+  if (!tier) return null;
+  const named = [view.bot_info?.name, view.bot_info?.provider].filter(
+    (value): value is string => typeof value === 'string' && value.trim() !== ''
+  );
+  const caption =
+    named.length > 0 && /automation/i.test(tier) ? named.join(' · ') : tier;
+  return { status: tier, caption };
+}
+
+/**
  * True only when EVERY server GPU truth axis independently confirms a physical renderer.
  * A raw WebGL renderer string is spoofable output; it is never hardware proof on its own.
  */

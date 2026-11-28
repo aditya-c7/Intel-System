@@ -141,6 +141,14 @@ export interface ComparisonInput {
   fontPrefs?: FontPrefsSignals;
   misc?: MiscSignals;
   versions?: VersionsSignals;
+  /**
+   * Confirmed navigator tampering (spoofed getters / forged UA-CH). When true, the
+   * spoofable CPU-core / RAM / platform (OS-family) sub-comparisons are FORGIVEN —
+   * they carry a zero penalty and abstain from the cpu denominator, because a
+   * mismatch then reflects the spoof, not a different machine. The ISA/architecture
+   * contradiction stays a hard veto regardless.
+   */
+  navigatorTampering?: boolean | null;
 }
 
 export interface FamilyScore {
@@ -414,13 +422,29 @@ function cpuSim(s: ComparisonInput, i: ComparisonInput): number | null {
     matched += 1;
   }
   /* One-sided / absent arch: abstain entirely — no agreement credit, no veto. */
-  if (a.cores !== null && a.cores !== undefined && b.cores !== null && b.cores !== undefined) {
-    comparable += 1;
-    if (a.cores === b.cores) matched += 1;
-  }
-  if (a.memoryGb !== null && a.memoryGb !== undefined && b.memoryGb !== null && b.memoryGb !== undefined) {
-    comparable += 1;
-    if (a.memoryGb === b.memoryGb) matched += 1;
+  /* Soft-penalty tier (re-basis v2): CPU cores, RAM and the platform (OS family)
+   * are spoofable navigator getters. A mismatch is a SOFT penalty — it lowers the
+   * cpu similarity but never vetoes. When navigator tampering is CONFIRMED on
+   * either side, those values are forged: the mismatch carries a ZERO penalty and
+   * the fields abstain from the denominator entirely. The hard veto is reserved
+   * for the ISA/architecture contradiction above. */
+  const tampered = s.navigatorTampering === true || i.navigatorTampering === true;
+  if (!tampered) {
+    if (a.cores !== null && a.cores !== undefined && b.cores !== null && b.cores !== undefined) {
+      comparable += 1;
+      if (a.cores === b.cores) matched += 1;
+    }
+    if (a.memoryGb !== null && a.memoryGb !== undefined && b.memoryGb !== null && b.memoryGb !== undefined) {
+      comparable += 1;
+      if (a.memoryGb === b.memoryGb) matched += 1;
+    }
+    /* Platform proxy: OS family rides in the cpu slot. */
+    const osA = str(a.osFamily).toLowerCase();
+    const osB = str(b.osFamily).toLowerCase();
+    if (osA && osB) {
+      comparable += 1;
+      if (osA === osB) matched += 1;
+    }
   }
   return comparable === 0 ? null : matched / comparable;
 }
@@ -701,7 +725,10 @@ export function similarityFamily(stored: ComparisonInput, incoming: ComparisonIn
 /* Version monotonicity + hard constraints                                     */
 /* -------------------------------------------------------------------------- */
 
-const HARD_VIOLATION_OS = 'os_family_mismatch';
+/* Re-basis v2: only an ISA/architecture contradiction is a hard veto. The OS-family
+ * (platform) mismatch keeps its violation string for telemetry/consistency flags but
+ * is now a SOFT penalty carried by the cpu family similarity (see `cpuSim`). */
+const SOFT_VIOLATION_OS = 'os_family_mismatch';
 const HARD_VIOLATION_ARCH = 'cpu_arch_mismatch';
 const VIOLATION_DOWNGRADE = 'version_downgrade_anomaly';
 const NOTE_DRIFT = 'version_upgrade_drift_allowed';
@@ -805,9 +832,11 @@ function blankPerFamily(weights: Record<Family, number>): Record<Family, FamilyS
  * Semantics:
  * - `matchScore` is the renormalized weighted similarity out of 100 over the
  *   families included in the denominator.
- * - Hard constraints (osFamily mismatch, CPU arch mismatch) veto the match in
- *   every mode except engine-only; a version downgrade on the same browser
- *   family vetoes the same way.
+ * - Hard constraint: ONLY a CPU ISA/architecture contradiction vetoes the match
+ *   (every mode except engine-only), plus a version downgrade on the same
+ *   browser family. CPU-core / RAM / platform (OS-family) mismatches are SOFT
+ *   penalties carried by the cpu family score; they carry ZERO penalty and
+ *   abstain from the denominator when `navigatorTampering` is confirmed.
  * - 'exact' additionally requires a full weight denominator (no exclusions)
  *   to count as a match — it is the perfect-match gate at threshold 100.
  */
@@ -868,14 +897,20 @@ export function compareFingerprints(
     }
   }
 
-  /* 3. Hard constraints. */
+  /* 3. Hard constraints. Only the ISA/architecture contradiction vetoes; the OS-family
+   * (platform) mismatch is reported as a soft violation and penalizes through the cpu
+   * family score — a forged navigator.platform under emulation must not orphan a real
+   * returning machine. */
   const osA = str(s.cpu?.osFamily).toLowerCase();
   const osB = str(i.cpu?.osFamily).toLowerCase();
   const archA = normalizeArch(str(s.cpu?.arch));
   const archB = normalizeArch(str(i.cpu?.arch));
   const osMismatch = Boolean(osA && osB && osA !== osB);
   const archMismatch = Boolean(archA && archB && archA !== archB);
-  if (osMismatch) violations.push(HARD_VIOLATION_OS);
+  // Confirmed navigator tampering forgives the soft platform mismatch entirely (the claim
+  // is forged); the ISA contradiction is never forgiven.
+  const navigatorTamperingConfirmed = s.navigatorTampering === true || i.navigatorTampering === true;
+  if (osMismatch && !navigatorTamperingConfirmed) violations.push(SOFT_VIOLATION_OS);
   if (archMismatch) violations.push(HARD_VIOLATION_ARCH);
 
   /* 4. Weighted score with denominator renormalization. */
@@ -898,9 +933,10 @@ export function compareFingerprints(
   }
   const matchScore = weightSum > 0 ? round3((weighted / weightSum) * 100) : 0;
 
-  /* 5. Match decision. */
+  /* 5. Match decision. Hard veto reserved for the ISA/architecture contradiction
+   * (and the version downgrade anomaly); spoofable-field mismatches stay soft. */
   let veto = false;
-  if (safeMode !== 'engine-only' && (osMismatch || archMismatch)) veto = true;
+  if (safeMode !== 'engine-only' && archMismatch) veto = true;
   if (safeMode !== 'engine-only' && violations.indexOf(VIOLATION_DOWNGRADE) !== -1) veto = true;
   const threshold = MODE_THRESHOLDS[safeMode];
   let match = !veto && matchScore >= threshold;

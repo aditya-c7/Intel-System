@@ -716,6 +716,7 @@ export type RecognitionSource =
   | 'First-Party Cookie'
   | 'First-Party LocalStorage'
   | 'Hardware Fingerprint (Cookie-less / Incognito)'
+  | 'Hardware Identity Index (Re-link)'
   | 'New First-Party ID';
 
 export interface IntelVisitorResponse {
@@ -911,6 +912,8 @@ export interface IntelVisitorResponse {
   /* ------------------------------------------------------------------------ */
   /** Normalized GPU truth state refined beyond the coarse `gpuObservation` bucket. */
   gpu_truth_state?: GpuTruthState;
+  /** S00/P06 — machine-readable VM assertion (virtualisation_confirmed | physical_asserted | likely_not_proven). */
+  virtualisation_assertion?: 'virtualisation_confirmed' | 'physical_asserted' | 'likely_not_proven' | null;
   /** True when the raw client GPU answer is unreliable (masked / spoofed / unreadable). */
   gpu_answer_unreliable?: boolean;
   /** Concrete headless-Chromium variant, when a headless UA / brand was observed. */

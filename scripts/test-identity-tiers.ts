@@ -20,6 +20,13 @@ import {
   type VisitorIdentityTier,
 } from '../src/lib/identityTiers';
 import { deriveSupplementaryCohort } from '../src/lib/supplementaryCohort';
+import { resolveIdentityStage } from '../src/lib/identityEngine.ts';
+import {
+  blockKeysFor,
+  canonicalIdentityFeatures,
+  findCandidates,
+  upsertBlocks,
+} from '../src/server/identity/identityIndex.ts';
 
 let passed = 0;
 const failures: string[] = [];
@@ -659,6 +666,132 @@ check('empty and hostile input fails closed without throwing', () => {
     assert.equal(result?.status, 'shadow');
     assert.deepEqual(Object.keys(result ?? {}).sort(), ['cohort_key', 'evidence_score', 'status', 'version']);
   }
+});
+
+/* -------------------------------------------------------------------------- */
+/* Re-basis v2 — cold-start honesty + hardware-bucket backlink order           */
+/* -------------------------------------------------------------------------- */
+
+section('Re-basis v2: cold-start honesty + identity-index hardware backlink');
+
+check('an unseen (post-rotation) hardware hash resolves as an honest cold start', () => {
+  const result = resolveIdentityStage({
+    exactHardwareId: 'hwid_brandnewmachine0001',
+    distinctStorageSeedsCount: 1,
+  });
+  assert.equal(result.stage, 'new_enrollment');
+  assert.equal(result.visitorId, null);
+  // The full cold-start ladder is total: no query, no candidates, no privacy flag.
+  assert.doesNotThrow(() => {
+    resolveIdentityStage({ exactHardwareId: 'hwid_brandnewmachine0001' });
+    resolveIdentityStage({});
+  });
+});
+
+check('canonical simhash tokens exclude the spoofable CPU-core getter (re-basis v2)', () => {
+  const tokens = canonicalIdentityFeatures({
+    hardwareFingerprint: 'hwid_abc',
+    browser: { family: 'Chrome', major: '153' },
+    os: { family: 'Windows' },
+    cpu: { cores: 8, architecture: 'x86_64' },
+    canvas: { hash: 'c1' },
+    webgl: { hash: 'w1' },
+    audio: { hash: 'a1' },
+  });
+  assert.ok(tokens.includes('hw:hwid_abc'), tokens.join(','));
+  assert.ok(tokens.includes('cpuarch:x86_64'), tokens.join(','));
+  assert.ok(tokens.includes('canvas:c1'), tokens.join(','));
+  // navigator.hardwareConcurrency must never enter the stable token set again.
+  assert.ok(!tokens.some((token) => token.startsWith('cpu:')), tokens.join(','));
+  // Browser majors stay excluded (churn monthly).
+  assert.ok(!tokens.some((token) => token.startsWith('browser:chrome|15')), tokens.join(','));
+});
+
+/** Minimal identity_blocks adapter covering the two statements the backlink uses. */
+interface BacklinkRow {
+  bucket_key: string;
+  visitor_id: string;
+}
+function makeBacklinkDb(rows: BacklinkRow[]): {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    run(...params: unknown[]): { changes: number; lastInsertRowid?: number | bigint };
+    get(...params: unknown[]): unknown;
+    all(...params: unknown[]): unknown[];
+  };
+} {
+  return {
+    exec(_sql: string): void {
+      /* schema no-op for this fixture */
+    },
+    prepare(sql: string) {
+      return {
+        run(...params: unknown[]): { changes: number; lastInsertRowid?: number | bigint } {
+          if (sql.includes('INSERT OR IGNORE INTO identity_blocks')) {
+            rows.push({
+              bucket_key: String(params[0] ?? ''),
+              visitor_id: String(params[1] ?? ''),
+            });
+          }
+          return { changes: 1 };
+        },
+        get(): unknown {
+          return undefined;
+        },
+        all(...params: unknown[]): unknown[] {
+          if (sql.includes('SELECT visitor_id FROM identity_blocks WHERE bucket_key = ?')) {
+            const key = String(params[0] ?? '');
+            return rows
+              .filter((row) => row.bucket_key === key)
+              .map((row) => ({ visitor_id: row.visitor_id }));
+          }
+          return [];
+        },
+      };
+    },
+  };
+}
+
+check('hardware hit re-links the SAME visitor id via bucket keys (wiped-cookie backlink)', () => {
+  const rows: BacklinkRow[] = [];
+  const db = makeBacklinkDb(rows);
+  const now = '2026-11-29T00:00:00.000Z';
+  // Original enrollment: Chrome on the machine, keyed under hwid_machine_a.
+  const enrolled = blockKeysFor({
+    hardwareFingerprint: 'hwid_machine_a',
+    browser: { family: 'Chrome', major: '153' },
+    os: { family: 'Windows' },
+    gpu: { vendor: 'NVIDIA', renderer: 'RTX' },
+    net: { ip: '1.2.3.4' },
+  });
+  upsertBlocks(db, 'V1', enrolled, now);
+  // Wiped cookie/profile, same machine, different browser family: the hw_hash bucket
+  // must surface the EXISTING visitor id before anything mints a new one.
+  const incoming = blockKeysFor({
+    hardwareFingerprint: 'hwid_machine_a',
+    browser: { family: 'Firefox', major: '149' },
+    os: { family: 'Windows' },
+  });
+  const candidates = findCandidates(db, incoming, 50);
+  assert.deepEqual(candidates, ['V1']);
+});
+
+check('hardware miss yields no candidates — a new id is honestly minted', () => {
+  const rows: BacklinkRow[] = [];
+  const db = makeBacklinkDb(rows);
+  const now = '2026-11-29T00:00:00.000Z';
+  const enrolled = blockKeysFor({
+    hardwareFingerprint: 'hwid_machine_a',
+    browser: { family: 'Chrome', major: '153' },
+    os: { family: 'Windows' },
+  });
+  upsertBlocks(db, 'V1', enrolled, now);
+  const unseen = blockKeysFor({
+    hardwareFingerprint: 'hwid_unseen_machine_b',
+    browser: { family: 'Chrome', major: '153' },
+    os: { family: 'Windows' },
+  });
+  assert.deepEqual(findCandidates(db, unseen, 50), []);
 });
 
 /* -------------------------------------------------------------------------- */

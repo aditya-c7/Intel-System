@@ -62,8 +62,8 @@ import {
   type ClientHintsInput,
 } from './src/shared/normalization/uaNormalizer';
 import { enrichNetwork, resolveAsnOrganization, subnetOf } from './src/server/network/asnEnricher';
-import { ensureIdentitySchema, blockKeysFor, upsertBlocks, IDENTITY_SCHEMA_SQL } from './src/server/identity/identityIndex';
-import { resolveVisitor, upsertVisitorProfile, type ResolverProfile, type ResolveVisitorResult } from './src/server/identity/resolver';
+import { ensureIdentitySchema, blockKeysFor, upsertBlocks, findCandidates, loadVisitorProfile, IDENTITY_SCHEMA_SQL } from './src/server/identity/identityIndex';
+import { resolveVisitor, upsertVisitorProfile, upsertVisitorLink, type ResolverProfile, type ResolveVisitorResult } from './src/server/identity/resolver';
 import { scoreConfidence } from './src/server/identity/confidenceScorer';
 import type { BotInfo } from './src/types/visitor';
 import {
@@ -109,6 +109,7 @@ import {
   resolveIdentityStage,
 } from './src/lib/identityEngine';
 import { decideVerdictTier } from './src/lib/verdict';
+import { resolveVmIntegrity } from './src/lib/vmIntegrity';
 import { resolveAgentProofMethod } from './src/lib/aiBotDirectory';
 import {
   AGENT_REGISTRY as REGISTRY_AGENTS,
@@ -6696,6 +6697,8 @@ interface RequestIntegrityContext {
   botClassification?: BotClassification;
   /** Real async Web Bot Auth verification result (or page-attestation equivalent). */
   webBotAuth?: WbaVerification | null;
+  /** Compiled net-intel bitmask + provenance sealed by the Worker edge (additive). */
+  edgeNetworkFlags?: { netFlags: number | null; netFlagsSources: string };
 }
 
 /**
@@ -7504,6 +7507,10 @@ function sanitizeAndReinforceSecuritySignals(
   // explicit verified IP-geolocation country may become origin_country; a timezone is never
   // turned into a country, and a legacy mismatch hint is diagnostic-only inside the resolver.
   const shadowVpnVerdict = resolveVpnMethods({
+    // Compiled net-intel bitmask sealed by the Worker (VPN/DC/PROXY/TOR/BAD_IP).
+    // Additive evidence only — the resolver's own restraints (no TZ->VPN, no
+    // datacenter->residential-proxy) remain the law of this verdict.
+    networkFlags: requestContext.edgeNetworkFlags?.netFlags ?? null,
     browserTimezone,
     ipTimezone,
     canonicalMismatch: hasTzMismatch,
@@ -7740,9 +7747,13 @@ function sanitizeAndReinforceSecuritySignals(
     : [];
 
   // Persistence mode resolution order is fixed: hardware-fingerprint recovery wins, then a
-  // private / restricted storage context, else a first-party cookie.
+  // private / restricted storage context, else a first-party cookie. The identity-index
+  // hardware re-link is the same storage-less hardware recovery family and maps identically.
   let persistenceMode: SecuritySignals['persistenceMode'] = 'First-Party Cookie';
-  if (recognitionSource === 'Hardware Fingerprint (Cookie-less / Incognito)') {
+  if (
+    recognitionSource === 'Hardware Fingerprint (Cookie-less / Incognito)' ||
+    recognitionSource === 'Hardware Identity Index (Re-link)'
+  ) {
     persistenceMode = 'Hardware ID Recovered';
   } else if (incognitoLikely) {
     persistenceMode = 'Private / Restricted Storage';
@@ -7750,11 +7761,13 @@ function sanitizeAndReinforceSecuritySignals(
 
   // Incognito cross-reference: a device recognized purely through its hardware fingerprint
   // means no first-party cookie / storage token survived — treat as incognito or cleared.
-  // Exhaustive: raw client flag, the hardware-fingerprint recognition path, or a persistence
-  // mode that resolves to 'Hardware ID Recovered' all count as incognito / cleared storage.
+  // Exhaustive: raw client flag, the hardware-fingerprint recognition paths (direct hit or
+  // identity-index re-link), or a persistence mode that resolves to 'Hardware ID Recovered'
+  // all count as incognito / cleared storage.
   const incognitoOrCleared =
     Boolean(raw?.incognitoOrCleared) ||
     recognitionSource === 'Hardware Fingerprint (Cookie-less / Incognito)' ||
+    recognitionSource === 'Hardware Identity Index (Re-link)' ||
     persistenceMode === 'Hardware ID Recovered';
 
   // Final incognito verdict: the client's own storage probe, or the server-side cross-session
@@ -7869,7 +7882,10 @@ function sanitizeAndReinforceSecuritySignals(
     ? automationLabel || 'AI Agent'
     : botSubtype === 'good_bot'
     ? automationLabel || 'Search Crawler'
-    : 'Verified Human';
+    // Canonical tier is authoritative (verdict_tier + the dashboard bind to it). This legacy
+    // mirror must never claim a human verdict the canonical machine has not awarded: an
+    // uncorroborated human-subtype session is a PASSIVE session until corroboration lands.
+    : 'Unverified / Passive Session';
   const botStatus = crispBotStatus(rawBotStatus, tileRuntimeOs);
   const aiAgentDetail =
     aiAgent?.detected && aiAgent.agentName
@@ -7896,7 +7912,7 @@ function sanitizeAndReinforceSecuritySignals(
     ? `${hardAutomationReasons.join('; ') || 'Stealth / anti-detect automation runtime detected'} — hard automation artifact, never a verified human`
     : botSubtype === 'human' && !aiAgent?.detected
       ? developerToolsAttached
-        ? `Verified human interactive session · ${
+        ? `Unverified / passive session · ${
             // Only STRONG protocol proof may say "CDP attached". A weak runtime leak / Error
             // preview is developer-tools telemetry and must never claim a CDP attachment.
             requestContext.strongCdpProof
@@ -7907,7 +7923,7 @@ function sanitizeAndReinforceSecuritySignals(
               ? ` (${raw.automationEnvironment})`
               : ''
           }`
-        : 'Verified human interactive session'
+        : 'Unverified / passive session — canonical verdict_tier carries the corroboration state'
       : registryBotDetail
       ? registryBotDetail
       : aiAgentDetail
@@ -8126,6 +8142,20 @@ function sanitizeAndReinforceSecuritySignals(
     privacyHardened: Boolean(raw?.privacySettings || raw?.privacy_hardened || raw?.isTorBrowserClient),
   });
   const physicalGpuVerified = hasRealUnmaskedGpu && sharedGpuTruth.state === 'hardware';
+  // S00/P06 — the VM verdict must be ASSERTABLE, not forever "likely, not proven". The pure
+  // evaluator asserts virtualisation only when ≥2 independent signals agree (hypervisor
+  // signature, or software rasteriser + environment-coherence evidence); anything less stays
+  // honest. Published verbatim as an additive envelope field — never re-derived client-side.
+  const vmIntegrity = resolveVmIntegrity({
+    gpuVendor: hardwareSignals.gpuVendor,
+    gpuRenderer: hardwareSignals.gpuRenderer,
+    cores:
+      typeof rawGpuExtras.hardwareConcurrency === 'number'
+        ? rawGpuExtras.hardwareConcurrency
+        : undefined,
+    memory:
+      typeof rawGpuExtras.deviceMemory === 'number' ? rawGpuExtras.deviceMemory : undefined,
+  });
   let vmStatus =
     tamperedRequest || replayDetected
       ? 'Tampered / Replayed'
@@ -8150,7 +8180,11 @@ function sanitizeAndReinforceSecuritySignals(
       : isTampered
       ? vmReason || tamperReasons[0] || 'Operating-system / User-Agent tampering detected'
       : softwareRenderedGpu
-      ? 'Software-rendered graphics — virtualization likely, not proven; virtual machine not confirmed'
+      ? `Software-rendered graphics — virtualization likely, not proven; virtual machine not confirmed${
+          vmIntegrity.virtualisation_assertion === 'virtualisation_confirmed'
+            ? '; virtualisation CONFIRMED by ≥2 independent signals (software rasteriser + environment coherence)'
+            : ''
+        }`
       : physicalGpuVerified
       ? 'Unmasked physical GPU & consistent OS platform verified'
       : `GPU truth ${sharedGpuTruth.state}: ${sharedGpuTruth.reasons.join('; ')} — physical hardware not verified`;
@@ -8340,6 +8374,10 @@ function sanitizeAndReinforceSecuritySignals(
   // cannot manufacture a residential claim.
   const proxyAsnMatch = String(location.asn || '').match(/\d+/);
   const proxyDetails: ProxyDetails = resolveProxyDetails({
+    // Compiled net-intel bitmask: a DC bit makes datacenter_result true (fixing the lab's
+    // residential-proxy-exit mislabel), TOR/BAD_IP feed blocklist/tor evidence. A CIDR bit
+    // can NEVER emit 'residential' — proxyTruth's own precedence enforces that.
+    networkFlags: requestContext.edgeNetworkFlags?.netFlags ?? null,
     datacenterResult: datacenterAsn,
     verifiedGoodBot: verifiedGoodCrawler || botSubtype === 'good_bot',
     asnType: datacenterAsn ? 'datacenter' : undefined,
@@ -9004,6 +9042,81 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
           recognitionSource = 'Hardware Fingerprint (Cookie-less / Incognito)';
         } else {
           rejectedHardwareOnlyMatch = true;
+        }
+      }
+
+      // S17/P03/P05/P07 — hardware backlink, resolution-order change: the direct
+      // `visitors.hardware_id` column only ever holds the LAST visitor seen on a machine,
+      // so a wiped cookie/profile used to mint a brand-new visitor id even though the
+      // identity index already knows this machine. Before the caller below can create a
+      // new visitor row, consult the identity index by hardware digest / bucket keys and
+      // re-link the existing visitor. Only a hardware-equality hit is adoptable here; a
+      // band / gpu-bucket / net-bucket candidate without the SAME hardware digest is not
+      // a machine match and still mints fresh. The adoption reuses the existing linking
+      // machinery (`visitor_links` upsert) and the identical corroboration gate as the
+      // direct hit above — cookie-path semantics and every write path are unchanged.
+      if (!existingVisitor && hardwareId) {
+        try {
+          ensureIdentitySchema(db);
+          const incomingHw = String(hardwareId).trim().toLowerCase();
+          const backlinkProfile: ResolverProfile = {
+            hardwareFingerprint: hardwareId,
+            browser: { family: browserDevice.browser },
+            os: { family: browserDevice.os },
+            net: { ip: extractedIp, asn: location.asn },
+          };
+          const backlinkCandidates = findCandidates(db, blockKeysFor(backlinkProfile), 50);
+          for (const candidateId of backlinkCandidates) {
+            const stored = loadVisitorProfile(db, candidateId);
+            if (!stored) continue;
+            const storedProfileHw = stored.profile?.hardwareFingerprint;
+            const storedHw =
+              (typeof stored.hardware_fingerprint === 'string' &&
+                stored.hardware_fingerprint.trim().toLowerCase()) ||
+              (typeof storedProfileHw === 'string' && storedProfileHw.trim().toLowerCase()) ||
+              '';
+            if (!storedHw || storedHw !== incomingHw) continue;
+            // Same honesty gate as the direct storage-less hardware hit above: a
+            // software-rendered homogeneous cloud container never inherits a foreign id.
+            const backlinkSoftwareRenderer = /swiftshader|llvmpipe|softpipe|software|masked|unavailable/i.test(
+              String(hardwareSignals.gpuRenderer || '') + ' ' + String(hardwareSignals.gpuVendor || '')
+            );
+            const backlinkHomogeneousContainer =
+              backlinkSoftwareRenderer &&
+              (classification.isDatacenterOrHosting || Boolean(rawSecuritySignals?.isHeadless));
+            if (
+              backlinkHomogeneousContainer ||
+              !hardwareOnlyMatchCorroborated(
+                db,
+                candidateId,
+                browserFamilyKey(browserDevice.browser),
+                osFamilyKey(browserDevice.os),
+                location.asn
+              )
+            ) {
+              continue;
+            }
+            const linkedRow = db
+              .prepare('SELECT * FROM visitors WHERE visitor_id = ?')
+              .get(candidateId) as VisitorRow | undefined;
+            if (!linkedRow) continue;
+            existingVisitor = linkedRow;
+            existingHwidVisitor = true;
+            recognitionSource = 'Hardware Identity Index (Re-link)';
+            // Record the stitch on the existing visitor_links table (best-effort there).
+            upsertVisitorLink(
+              db,
+              candidateId,
+              incomingHw,
+              'hardware_index_backlink',
+              100,
+              new Date().toISOString()
+            );
+            break;
+          }
+        } catch {
+          // The identity-index backlink is additive: any failure falls through to the
+          // ordinary fresh-mint path below.
         }
       }
     }
@@ -10040,6 +10153,11 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         replayDetected: envelopeVerdict.replayDetected,
         requestIntegrityReason: envelopeVerdict.requestIntegrityReason,
         requestNonce: envelopeVerdict.requestNonce,
+        // Compiled net-intel flags sealed by the Worker edge (x-intel-edge-geo).
+        edgeNetworkFlags: {
+          netFlags: edgeGeo.netFlags,
+          netFlagsSources: edgeGeo.netFlagsSources,
+        },
         // Real edge RTT feeds only the labelled RTT-based light-distance estimate in vpn_methods.
         clientTcpRttMs: edgeTransportForTrust.clientTcpRtt,
         torExitNode,
@@ -10486,7 +10604,16 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       userAgent: fullRequestUserAgent,
       webBotAuth: effectiveWba,
       ipInKnownBotCidr: Boolean(aiAgent?.verified),
-      uaLooksLikeBot: Boolean(aiAgent?.detected || registryAgent),
+      // A command-line automation tool persona (curl/wget/python-requests/...) announced by
+      // a DOM-bearing client is a UA that "looks like a bot" even though it impersonates no
+      // crawler: the shared normalizer flags it and the client probe emits the hard
+      // 'ua.automation-signature' reason, so this input keeps rule 7 honest for it.
+      uaLooksLikeBot: Boolean(
+        aiAgent?.detected ||
+          registryAgent ||
+          (uaIdentity as { automation_signature?: boolean } | null | undefined)
+            ?.automation_signature === true
+      ),
       category: registryAgent?.category,
       directory: aiAgent
         ? {
@@ -11104,10 +11231,18 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         distinctSeeds
       );
       if (existingVisitor || verifiedVid) {
+        // Confirmed navigator tampering forgives spoofable-field (cores / RAM / platform)
+        // mismatches in the engine ladder — soft-penalty re-basis, never a hard veto.
+        const navigatorTamperingForMatch = Boolean(
+          reconciledTampering.detected ||
+            securitySignals.tamperedRequest ||
+            (botVerdict === 'bad' && botInfo?.identity === 'spoofed')
+        );
         resolvedIdentity = await resolveVisitor(db, {
           profile: identityProfile,
           storageVisitorId: verifiedVid ?? null,
           isMobileIos,
+          navigatorTampering: navigatorTamperingForMatch,
         });
       }
     } catch {
@@ -11806,6 +11941,19 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
             (tamperingAssessment?.details as unknown as Record<string, unknown> | undefined)
               ?.gpu_answer_unreliable
           );
+    // S00/P06 — VM assertion recomputed here from envelope-scope inputs (pure evaluator).
+    const publishedVmAssertion = resolveVmIntegrity({
+      gpuVendor: hardwareSignals.gpuVendor,
+      gpuRenderer: hardwareSignals.gpuRenderer,
+      cores:
+        typeof (rawExtras as Record<string, unknown>).hardwareConcurrency === 'number'
+          ? ((rawExtras as Record<string, unknown>).hardwareConcurrency as number)
+          : undefined,
+      memory:
+        typeof (rawExtras as Record<string, unknown>).deviceMemory === 'number'
+          ? ((rawExtras as Record<string, unknown>).deviceMemory as number)
+          : undefined,
+    }).virtualisation_assertion;
     const publishedAudioStabilityClass: IntelVisitorResponse['audio_stability_class'] =
       ((hardwareSignals as unknown as Record<string, unknown>).audioStabilityClass ??
         undefined) as IntelVisitorResponse['audio_stability_class'];
@@ -11923,6 +12071,8 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
          Informational only: never scored, never an identity seed, never a verdict input. */
       gpu_truth_state: publishedGpuTruthState,
       gpu_answer_unreliable: publishedGpuAnswerUnreliable,
+      // Machine-readable VM assertion from resolveVmIntegrity (>=2-independent-signal rule).
+      virtualisation_assertion: publishedVmAssertion,
       // P0-3 — verbatim server-computed observation (never re-derived or fabricated).
       gpuObservation: publishedGpuObservation,
       headless_mode: publishedHeadlessMode,
@@ -12159,6 +12309,8 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       // top-level mirrors keep existing clients working without any parallel scoring math.
       gpu_truth_state: publishedGpuTruthState,
       gpu_answer_unreliable: publishedGpuAnswerUnreliable,
+      // Machine-readable VM assertion from resolveVmIntegrity (>=2-independent-signal rule).
+      virtualisation_assertion: publishedVmAssertion,
       // P0-3 — verbatim server-computed observation (never re-derived or fabricated).
       gpuObservation: publishedGpuObservation,
       headless_mode: publishedHeadlessMode,

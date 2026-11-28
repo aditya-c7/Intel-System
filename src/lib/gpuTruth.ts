@@ -15,6 +15,11 @@
  *  - A stealth-template denylist (known forged strings), constant WebGL placeholder
  *    strings, and a high-end renderer claim whose unmasked identity is missing (or is
  *    contradicted by a low shader-precision capability) produce `spoofed_suspect`.
+ *  - S14/S00: an unmasked renderer that claims a known hardware GPU family while
+ *    software-renderer evidence exists (SOFTWARE_RENDERER_PATTERN on any WebGL surface,
+ *    or the collector's SwiftShader caveat) is a claimed-vs-observed spoof, and an
+ *    Apple-Silicon claim on a non-Apple platform persona is likewise a contradiction
+ *    (abstaining when no platform evidence is supplied).
  *  - A masked/absent `WEBGL_debug_renderer_info` extension, or missing unmasked strings,
  *    produce `masked` with `answerUnreliable: true`. A privacy-hardened runtime is labelled
  *    as such in the reasons but is still not a trustworthy hardware answer.
@@ -56,6 +61,20 @@ export interface GpuTruthInput {
   shaderPrecisionProfile?: string | null;
   /** Explicit browser privacy-hardening posture; annotates a masked verdict. */
   privacyHardened?: boolean | null;
+  /**
+   * S14 — the collector's SwiftShader / software-rasteriser caveat: the WebGL surfaces
+   * were collected on a software backend even though the renderer strings themselves do
+   * not admit it (e.g. a failed `failIfMajorPerformanceCaveat` probe or a leaked backend
+   * annotation). Accepts `true` or a caveat string naming the software backend.
+   */
+  softwareRendererCaveat?: boolean | string | null;
+  /**
+   * S00 — the OS persona the rest of the payload claims (the UA-CH platform / UA family
+   * the session presents), used ONLY for the renderer-vs-platform sanity check. The
+   * `claimedOs` alias is accepted. When the caller supplies no platform evidence the
+   * check abstains — nothing is inferred here.
+   */
+  claimedPlatformOs?: string | null;
 }
 
 export interface GpuTruthStateResult {
@@ -91,6 +110,21 @@ const GENERIC_MODEL_PATTERN =
 /** Real manufacturer tokens. Only consulted after every negative rule has passed. */
 const HARDWARE_GPU_PATTERN =
   /nvidia|geforce|quadro|radeon|\bamd\b|\bintel\b|iris|uhd graphics|hd graphics|arc graphics|apple m[1-9]|adreno|mali|powervr|videocore|apple gpu/i;
+
+/**
+ * S14/S00 — known hardware GPU FAMILIES an unmasked renderer string can CLAIM. Unlike
+ * HIGH_END_RENDERER_PATTERN (unsupported high-end model claims), this matches the whole
+ * family so an "Intel(R) UHD Graphics 630" claim over a SwiftShader backend is caught too.
+ */
+const CLAIMED_HARDWARE_FAMILY_PATTERN =
+  /apple\s*m[1-9]\b|\bnvidia\b|geforce|quadro|\bradeon\b|\bintel\b[\s\S]{0,24}\b(?:uhd|iris|hd graphics|arc)\b/i;
+
+/** An Apple-Silicon family claim. Apple Silicon GPUs exist only on Apple platforms. */
+const APPLE_SILICON_CLAIM_PATTERN = /\bapple\s*m[1-9]\b|\bapple gpu\b/i;
+
+/** Caveat strings the collector may attach when a software backend was observed. */
+const SOFTWARE_CAVEAT_PATTERN =
+  /swiftshader|llvmpipe|softpipe|software[-_ ]?(?:render|raster|graphics)|basic render/i;
 
 /** Constant strings returned when a runtime hides its real WebGL implementation. */
 const CONSTANT_WEBGL_STRINGS: ReadonlySet<string> = new Set([
@@ -154,6 +188,37 @@ function isIntelIncVendor(value: string): boolean {
   return /^intel\s+inc\.?$/i.test(value.trim());
 }
 
+/** S14 — a collector software-renderer caveat counts as software evidence. */
+function softwareCaveatObserved(value: unknown): boolean {
+  try {
+    if (value === true) return true;
+    if (typeof value === 'string') return SOFTWARE_CAVEAT_PATTERN.test(value);
+  } catch {
+    // Hostile caveat strings abstain.
+  }
+  return false;
+}
+
+type PlatformPersona = 'apple' | 'windows' | 'linux' | 'android' | 'other' | null;
+
+/**
+ * S00 — coarse OS family from the caller-supplied platform persona. Unrecognised or
+ * missing evidence returns null, and the renderer-vs-platform check abstains.
+ */
+function platformPersona(value: unknown): PlatformPersona {
+  try {
+    const token = normalize(typeof value === 'string' ? value : '');
+    if (!token) return null;
+    if (/mac(?:os|intosh)?\b|os ?x|darwin|\bios\b|ipad|iphone/.test(token)) return 'apple';
+    if (/win(?:dows|32|64)?\b|\bnt\b/.test(token)) return 'windows';
+    if (/linux|cros|chrome ?os|ubuntu|debian|fedora/.test(token)) return 'linux';
+    if (/android/.test(token)) return 'android';
+    return 'other';
+  } catch {
+    return null;
+  }
+}
+
 type PrecisionStrength = 'weak' | 'strong' | 'unknown';
 
 function shaderPrecisionStrength(profile: string): PrecisionStrength {
@@ -183,6 +248,10 @@ function unique(reasons: string[]): string[] {
  * throws, never mutates its input, and returns identical output for identical input.
  *
  * Resolution order (first matching branch wins):
+ *  0. S14 — unmasked hardware-family claim + software-renderer evidence (any surface or
+ *     the collector's SwiftShader caveat) → `spoofed_suspect` (claimed-vs-observed);
+ *  0b. S00 — Apple-Silicon renderer claim on a non-Apple platform persona →
+ *     `spoofed_suspect` (claimed-vs-observed; abstains without platform evidence);
  *  1. positive software-rasteriser signature → `software_renderer`;
  *  2. stealth-template / constant-string / unsupported high-end claim → `spoofed_suspect`;
  *  3. masked debug extension or missing unmasked strings → `masked`;
@@ -211,14 +280,63 @@ export function resolveGpuTruthState(input: GpuTruthInput = {}): GpuTruthStateRe
 
     const signature = `${vendor} ${renderer} ${unmaskedVendor} ${unmaskedRenderer}`;
     const precision = shaderPrecisionStrength(shaderPrecisionProfile);
+    const caveat = readField(source, 'softwareRendererCaveat');
+    const claimedPlatformOsRaw =
+      readField(source, 'claimedPlatformOs') ?? readField(source, 'claimedOs');
 
-    // 1. Software rasterisers are a capability, not a VM verdict. Positive evidence here
-    //    outranks a forged high-end public string: the unmasked truth wins.
-    if (
+    // 0. S14/S00 — an UNMASKED renderer that claims a known hardware GPU family while
+    //    software-renderer evidence exists (the pattern on ANY WebGL surface, or the
+    //    collector's SwiftShader caveat) is a claimed-vs-observed contradiction: the
+    //    hardware claim is not backed by the runtime's real graphics backend.
+    const softwareEvidence =
       SOFTWARE_RENDERER_PATTERN.test(signature) ||
       SOFTWARE_VENDOR_PATTERN.test(vendor.trim()) ||
-      SOFTWARE_VENDOR_PATTERN.test(unmaskedVendor.trim())
+      SOFTWARE_VENDOR_PATTERN.test(unmaskedVendor.trim()) ||
+      softwareCaveatObserved(caveat);
+    const hardwareClaim = CLAIMED_HARDWARE_FAMILY_PATTERN.test(effectiveRenderer);
+    if (hardwareClaim && unmaskedRendererPresent && softwareEvidence) {
+      const softwareSurface = [vendor, renderer, unmaskedVendor, unmaskedRenderer].find(
+        (value) => value && SOFTWARE_RENDERER_PATTERN.test(value),
+      );
+      const observed =
+        caveat !== undefined && caveat !== null && softwareCaveatObserved(caveat)
+          ? `collector software-renderer caveat (${asString(caveat) || 'flag'})`
+          : `software-rasteriser signature on a WebGL surface ("${softwareSurface ?? 'software backend'}")`;
+      return {
+        state: 'spoofed_suspect',
+        answerUnreliable: true,
+        reasons: unique([
+          `claimed-vs-observed: unmasked renderer claims hardware "${effectiveRenderer}" but ${observed}`,
+          'claimed-hardware-contradicted-by-software-renderer-evidence',
+        ]),
+      };
+    }
+
+    // 0b. S00 — OS-persona sanity: an Apple-Silicon renderer claim on a non-Apple
+    //     platform persona (e.g. "Apple M2 Pro" under a Windows UA persona) cannot be
+    //     real hardware. No platform evidence in the input means the check abstains.
+    const persona = platformPersona(claimedPlatformOsRaw);
+    if (
+      unmaskedRendererPresent &&
+      APPLE_SILICON_CLAIM_PATTERN.test(effectiveRenderer) &&
+      (persona === 'windows' || persona === 'linux' || persona === 'android')
     ) {
+      return {
+        state: 'spoofed_suspect',
+        answerUnreliable: true,
+        reasons: unique([
+          `claimed-vs-observed: unmasked renderer claims Apple Silicon "${effectiveRenderer}" but the claimed platform persona is ${persona}`,
+          'claimed-apple-silicon-contradicts-platform-persona',
+        ]),
+      };
+    }
+
+    // 1. Software rasterisers are a capability, not a VM verdict. Positive evidence here
+    //    outranks a forged high-end public string: the unmasked truth wins. (The
+    //    softwareEvidence signals were computed once above for the claimed-vs-observed
+    //    rule; a lone caveat WITHOUT an unmasked hardware claim is not positive evidence
+    //    of a software renderer and keeps falling through to the masked/unknown ladder.)
+    if (softwareEvidence) {
       const reasons = [
         'software-rasteriser-signature-detected',
         'software-rendering-is-not-a-virtual-machine-verdict',

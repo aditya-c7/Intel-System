@@ -595,7 +595,7 @@ async function caseJ() {
   const ss = ssOf(json);
   const tiles = tilesOf(json);
   check(id, 'botSubtype is "human"', ss.botSubtype === 'human', 'human', ss.botSubtype);
-  check(id, 'bot.status is "Verified Human"', (tiles.bot || {}).status === 'Verified Human', 'Verified Human', (tiles.bot || {}).status);
+  check(id, 'bot.status is canonical passive tier', (tiles.bot || {}).status === 'Unverified / Passive Session', 'Unverified / Passive Session', (tiles.bot || {}).status);
   check(id, 'bot.scoreOutOf10 is 0', (tiles.bot || {}).scoreOutOf10 === 0, 0, (tiles.bot || {}).scoreOutOf10);
   check(id, 'vm.scoreOutOf10 is 0', (tiles.vm || {}).scoreOutOf10 === 0, 0, (tiles.vm || {}).scoreOutOf10);
   check(id, 'tamperedRequest is false', ss.tamperedRequest === false, false, ss.tamperedRequest);

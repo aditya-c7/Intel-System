@@ -190,8 +190,11 @@ function bandHex(simhash: bigint, band: number): string {
  * deliberately excluded (they churn monthly and would orphan the band buckets);
  * everything else that survives across browser reinstalls is included.
  *
- * Screen dimensions, DPR, touch and timezone are volatile context only. Screen/DPR/touch
- * are excluded outright; the timezone token is a single low-weight context vote — it is
+ * Re-basis v2 (S15/S04/S05): the `cpu:<cores>` token (navigator.hardwareConcurrency)
+ * is removed — a fake getter under phone emulation used to vote a machine's simhash
+ * into different bands. The ISA/architecture token stays (a real ISA contradiction
+ * remains a hard veto downstream); screen dimensions, DPR, touch and the RAM size
+ * were never hashed. The timezone token is a single low-weight context vote — it is
  * never a hard block key (see `blockKeysFor`) so travel cannot split a visitor.
  */
 export function canonicalIdentityFeatures(profile: BlockKeyProfile): string[] {
@@ -209,11 +212,10 @@ export function canonicalIdentityFeatures(profile: BlockKeyProfile): string[] {
   push('os', profile.os?.family);
   // Low-weight context only (one token); never a hard block key.
   push('tz', profile.timezone);
-  // screen width/height, DPR and touch are volatile: excluded from stable hashing.
+  // screen width/height, DPR, touch and the spoofable CPU-core/RAM getters are
+  // excluded from stable hashing (re-basis v2); the ISA token stays.
   const fontsCount = normalizeInt(profile.fonts?.count);
   if (fontsCount !== null && fontsCount > 0) tokens.push(`fonts:${fontsCount}`);
-  const cores = normalizeInt(profile.cpu?.cores);
-  if (cores !== null && cores > 0) tokens.push(`cpu:${cores}`);
   push('cpuarch', profile.cpu?.architecture);
   push('canvas', profile.canvas?.hash);
   push('webgl', profile.webgl?.hash);

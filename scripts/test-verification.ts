@@ -45,6 +45,10 @@ import {
   resolveGpuObservation,
   type GpuObservation,
 } from '../src/lib/specInvariants';
+import {
+  computeHardwareFingerprint,
+  type CollectedSignals,
+} from '../src/client/signals/index.ts';
 
 let passed = 0;
 const failures: string[] = [];
@@ -571,6 +575,168 @@ check(
   hardwareObservation === 'hardware_visible' && gpuObservationIsHardwareAnchor(hardwareObservation),
   hardwareObservation,
 );
+
+/* -------------------------------------------------------------------------- */
+/* Re-basis v2 — spoofed-field soft penalties (compareFingerprints)            */
+/* -------------------------------------------------------------------------- */
+
+section('Re-basis v2: spoofed-field soft penalties');
+
+{
+  /* Platform (OS family) mismatch: SOFT — flag stays, veto is gone. Same physical
+   * machine, forged navigator.platform under emulation. */
+  const forgedPlatform = clone(windowsProfile());
+  forgedPlatform.cpu = { arch: 'x86_64', cores: 8, memoryGb: 8, osFamily: 'macOS' };
+  const softOs = compareFingerprints(windowsProfile(), forgedPlatform, 'cross-browser');
+  check(
+    'os_family_mismatch is reported as a violation',
+    softOs.constraintViolations.includes('os_family_mismatch'),
+    softOs.constraintViolations.join(','),
+  );
+  check(
+    'os_family_mismatch no longer vetoes the match (cross-browser)',
+    softOs.match === true,
+    `score ${softOs.matchScore}`,
+  );
+  check(
+    'os_family_mismatch still lowers the cpu family score (soft penalty)',
+    softOs.perFamily.cpu.similarity < 1 && softOs.matchScore < 100,
+    `cpu ${softOs.perFamily.cpu.similarity} score ${softOs.matchScore}`,
+  );
+  check(
+    'os_family_mismatch does not veto in lenient mode either',
+    compareFingerprints(windowsProfile(), forgedPlatform, 'lenient').match === true,
+  );
+
+  /* ISA/architecture contradiction: the ONLY remaining hard veto. */
+  const forgedIsa = clone(windowsProfile());
+  forgedIsa.cpu = { arch: 'arm64', cores: 8, memoryGb: 8, osFamily: 'Windows' };
+  const hardIsa = compareFingerprints(windowsProfile(), forgedIsa, 'cross-browser');
+  check(
+    'cpu_arch_mismatch (ISA contradiction) is still a hard veto',
+    hardIsa.match === false && hardIsa.constraintViolations.includes('cpu_arch_mismatch'),
+    `score ${hardIsa.matchScore}`,
+  );
+
+  /* CPU-core / RAM mismatch without tampering: soft penalty, no veto, no flag. */
+  const differentCores = clone(windowsProfile());
+  differentCores.cpu = { arch: 'x86_64', cores: 4, memoryGb: 4, osFamily: 'Windows' };
+  const softCores = compareFingerprints(windowsProfile(), differentCores, 'cross-browser');
+  const identical = compareFingerprints(windowsProfile(), clone(windowsProfile()), 'cross-browser');
+  check(
+    'cpu-core/RAM mismatch is a soft penalty (no violation string)',
+    softCores.constraintViolations.length === 0,
+    softCores.constraintViolations.join(','),
+  );
+  check(
+    'cpu-core/RAM mismatch lowers the score but does not veto (cross-browser)',
+    softCores.matchScore < identical.matchScore,
+    `${softCores.matchScore} < ${identical.matchScore}`,
+  );
+
+  /* Confirmed navigator tampering: spoofable mismatches are FORGIVEN (penalty 0). */
+  const spoofedNavigator = clone(windowsProfile());
+  spoofedNavigator.cpu = { arch: 'x86_64', cores: 4, memoryGb: 4, osFamily: 'macOS' };
+  spoofedNavigator.navigatorTampering = true;
+  const forgiven = compareFingerprints(windowsProfile(), spoofedNavigator, 'cross-browser');
+  check(
+    'confirmed navigator tampering zeroes the cores/RAM/platform penalty',
+    forgiven.matchScore === identical.matchScore,
+    `${forgiven.matchScore} === ${identical.matchScore}`,
+  );
+  check(
+    'forgiven soft mismatches emit no violation flags',
+    forgiven.constraintViolations.length === 0,
+    forgiven.constraintViolations.join(','),
+  );
+  check(
+    'forgiveness applies in lenient mode too',
+    compareFingerprints(windowsProfile(), spoofedNavigator, 'lenient').match === true,
+  );
+  check(
+    'the ISA veto is NOT forgiven under confirmed tampering',
+    (() => {
+      const spoofedIsa = clone(windowsProfile());
+      spoofedIsa.cpu = { arch: 'arm64', cores: 4, memoryGb: 4, osFamily: 'macOS' };
+      spoofedIsa.navigatorTampering = true;
+      return compareFingerprints(windowsProfile(), spoofedIsa, 'cross-browser').match === false;
+    })(),
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Re-basis v2 — hardware digest field list                                    */
+/* -------------------------------------------------------------------------- */
+
+section('Re-basis v2: hardware digest excludes spoofable navigator fields');
+
+/** Minimal CollectedSignals carrying exactly the fields the digests read. */
+function digestSignals(overrides: {
+  hardwareConcurrency?: number | null;
+  deviceMemory?: number | null;
+  screenWidth?: number | null;
+  screenHeight?: number | null;
+  timezone?: string | null;
+  fonts?: string[];
+  gpu?: string | null;
+  pixelRatio?: number | null;
+}): CollectedSignals {
+  return {
+    webglGpuIdentity: { normalizedGpu: overrides.gpu ?? 'NVIDIA RT 4070', normalizedGpuHash: null, invariantLimits: { maxTextureSize: 16384 } },
+    fonts: { installed: overrides.fonts ?? ['Arial', 'Segoe UI'], fontHash: '', platformClassGuess: 'unknown' },
+    systemEntropy: {
+      timezone: overrides.timezone ?? 'Asia/Kolkata',
+      timezoneOffset: -330,
+      deviceMemory: overrides.deviceMemory ?? 8,
+      hardwareConcurrency: overrides.hardwareConcurrency ?? 8,
+      screen: {
+        width: overrides.screenWidth ?? 1920,
+        height: overrides.screenHeight ?? 1080,
+        colorDepth: 24,
+        pixelRatio: overrides.pixelRatio ?? 1,
+        maxTouchPoints: 0,
+      },
+      mediaDeviceCounts: { audioinput: 1, audiooutput: 2, videoinput: 1 },
+    },
+  } as unknown as CollectedSignals;
+}
+
+{
+  const baseline = computeHardwareFingerprint(digestSignals({}));
+  // Spoofable navigator getters / window geometry must NOT move the hardware digest
+  // (S15/S04/S05: phone emulation faked exactly these fields).
+  const spoofedCores = computeHardwareFingerprint(digestSignals({ hardwareConcurrency: 4 }));
+  const spoofedMemory = computeHardwareFingerprint(digestSignals({ deviceMemory: 2 }));
+  const spoofedScreen = computeHardwareFingerprint(digestSignals({ screenWidth: 390, screenHeight: 844 }));
+  check(
+    'hardware digest ignores navigator.hardwareConcurrency (removed)',
+    spoofedCores === baseline,
+    `${spoofedCores} vs ${baseline}`,
+  );
+  check(
+    'hardware digest ignores navigator.deviceMemory (removed)',
+    spoofedMemory === baseline,
+    `${spoofedMemory} vs ${baseline}`,
+  );
+  check(
+    'hardware digest ignores screen width/height (removed)',
+    spoofedScreen === baseline,
+    `${spoofedScreen} vs ${baseline}`,
+  );
+  // The kept anchors MUST still move the digest.
+  check(
+    'hardware digest still anchors on the GPU identity',
+    computeHardwareFingerprint(digestSignals({ gpu: 'Apple M4' })) !== baseline,
+  );
+  check(
+    'hardware digest still anchors on the font list',
+    computeHardwareFingerprint(digestSignals({ fonts: ['Arial'] })) !== baseline,
+  );
+  check(
+    'hardware digest still anchors on kept display capability (pixelRatio)',
+    computeHardwareFingerprint(digestSignals({ pixelRatio: 2 })) !== baseline,
+  );
+}
 
 /* -------------------------------------------------------------------------- */
 

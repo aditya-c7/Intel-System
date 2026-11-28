@@ -468,6 +468,12 @@ function parseLng(raw) {
   const value = Number.parseFloat(raw);
   return Number.isFinite(value) && Math.abs(value) <= 180 ? value : null;
 }
+function parseNetFlags(raw) {
+  if (raw === null || raw === void 0 || raw === "") return null;
+  const value = typeof raw === "number" ? raw : Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isInteger(value) || value < 0 || value > 31) return null;
+  return value;
+}
 function normalizeCountryCode(raw) {
   if (typeof raw !== "string") return "";
   const upper = raw.trim().toUpperCase();
@@ -593,6 +599,8 @@ function unverifiedEdgeGeo() {
     continent: "",
     accuracyRadius: null,
     asnNetwork: "",
+    netFlags: null,
+    netFlagsSources: "",
     isTorNetwork: false,
     trusted: false,
     source: "unverified"
@@ -645,6 +653,8 @@ function readEdgeGeoHeaders(headers, verify) {
         accuracyRadius: accuracyRadius2,
         asnNetwork: asnNetwork2,
         isTorNetwork: isTorNetwork2,
+        netFlags: parseNetFlags(payloadText(signedPayload, "netFlags")),
+        netFlagsSources: payloadText(signedPayload, "netFlagsSources"),
         trusted: true,
         source: "cloudflare"
       };
@@ -718,6 +728,10 @@ function readEdgeGeoHeaders(headers, verify) {
     accuracyRadius,
     asnNetwork,
     isTorNetwork,
+    // Raw platform headers (Vercel / Cloudflare direct) never carry the compiled
+    // net-intel table — only the Worker's sealed payload does. Honest null here.
+    netFlags: null,
+    netFlagsSources: "",
     trusted: false,
     source
   };
@@ -3896,6 +3910,30 @@ function runtimeSignalsFromInput(input) {
     }
   };
 }
+var AUTOMATION_TOOL_SPECS = [
+  { id: "curl", name: "curl", token: /(?:^|[\s(])curl\/([\d.]+)/i },
+  { id: "wget", name: "Wget", token: /(?:^|[\s(])wget\/([\d.]+)/i },
+  { id: "python-requests", name: "Python Requests", token: /python-requests\/([\d.]+)/i },
+  { id: "python-urllib", name: "Python urllib", token: /python-urllib\/([\d.]+)/i },
+  { id: "go-http-client", name: "Go HTTP Client", token: /go-http-client\/?([\d.]*)/i },
+  { id: "java", name: "Java", token: /(?:^|[\s(])Java\/([\w.]+)/ },
+  { id: "axios", name: "Axios", token: /(?:^|[\s(])axios\/([\d.]+)/i },
+  { id: "node-fetch", name: "node-fetch", token: /(?:^|[\s(])node-fetch\/?([\d.]*)/i },
+  { id: "libwww-perl", name: "libwww-perl", token: /libwww-perl\/([\d.]+)/i },
+  { id: "okhttp", name: "OkHttp", token: /okhttp\/([\d.]+)/i }
+];
+function detectAutomationTool(ua) {
+  const text = typeof ua === "string" ? ua : "";
+  if (!text) return null;
+  for (const spec of AUTOMATION_TOOL_SPECS) {
+    const m = spec.token.exec(text);
+    if (m !== null) {
+      const version = (m[1] ?? "").trim();
+      return { id: spec.id, name: spec.name, version, major: majorOf(version) };
+    }
+  }
+  return null;
+}
 var BLANK_IDENTITY = {
   os: "Unknown",
   os_version: "",
@@ -3912,7 +3950,9 @@ var BLANK_IDENTITY = {
   host_app: "",
   client_type: "unknown",
   form_factors: [],
-  wow64: false
+  wow64: false,
+  automation_signature: false,
+  automation_tool: ""
 };
 function normalizeIdentity2(input) {
   try {
@@ -3942,13 +3982,18 @@ function normalizeIdentity2(input) {
       }
     }
     const browserName = runtime.preferredBrowserName && isGenericBrowserName(browser.name) ? runtime.preferredBrowserName : browser.name;
+    const automationTool = detectAutomationTool(ua);
+    const showToolName = automationTool !== null && browserName === "Unknown";
+    const displayBrowserName = showToolName ? automationTool.name : browserName;
+    const displayBrowserFull = showToolName && !browser.full ? automationTool.version : browser.full;
+    const displayBrowserMajor = showToolName && !browser.major ? automationTool.major : browser.major;
     const formFactors = [...uad?.formFactors ?? [], ...secCh.formFactors];
     const identity = {
       os: osRes.os,
       os_version: osRes.os_version,
-      browser_name: browserName,
-      browser_major_version: browser.major,
-      browser_full_version: browser.full,
+      browser_name: displayBrowserName,
+      browser_major_version: displayBrowserMajor,
+      browser_full_version: displayBrowserFull,
       device: osRes.device,
       device_model: osRes.device_model,
       architecture: archRes.architecture,
@@ -3959,7 +4004,9 @@ function normalizeIdentity2(input) {
       host_app: runtime.host_app,
       client_type: runtime.client_type,
       form_factors: formFactors,
-      wow64: uad?.wow64 === true || secCh.wow64 === true
+      wow64: uad?.wow64 === true || secCh.wow64 === true,
+      automation_signature: automationTool !== null,
+      automation_tool: automationTool !== null ? automationTool.id : ""
     };
     if (browser.is_headless_brand) identity.is_headless_brand = true;
     if (versionSourceExists(ua, uad, secCh) && !identity.browser_major_version) {
@@ -3992,7 +4039,9 @@ var BLANK_USER_AGENT = {
   host_app: "",
   client_type: "unknown",
   formFactors: [],
-  wow64: false
+  wow64: false,
+  automation_signature: false,
+  automation_tool: ""
 };
 function serializeBrandList(brands) {
   return brands.filter((entry) => entry && typeof entry.brand === "string").map((entry) => `"${entry.brand}";v="${entry.version ?? ""}"`).join(", ");
@@ -4108,7 +4157,9 @@ function normalizeUserAgent(input) {
       host_app: identity.host_app,
       client_type: identity.client_type,
       formFactors: identity.form_factors,
-      wow64: identity.wow64
+      wow64: identity.wow64,
+      automation_signature: identity.automation_signature,
+      automation_tool: identity.automation_tool
     };
   } catch {
     return { ...BLANK_USER_AGENT };
@@ -5058,8 +5109,6 @@ function canonicalIdentityFeatures(profile) {
   push("tz", profile.timezone);
   const fontsCount = normalizeInt(profile.fonts?.count);
   if (fontsCount !== null && fontsCount > 0) tokens.push(`fonts:${fontsCount}`);
-  const cores = normalizeInt(profile.cpu?.cores);
-  if (cores !== null && cores > 0) tokens.push(`cpu:${cores}`);
   push("cpuarch", profile.cpu?.architecture);
   push("canvas", profile.canvas?.hash);
   push("webgl", profile.webgl?.hash);
@@ -5398,13 +5447,22 @@ function cpuSim(s, i) {
     if (archA !== archB) return 0;
     matched += 1;
   }
-  if (a.cores !== null && a.cores !== void 0 && b.cores !== null && b.cores !== void 0) {
-    comparable += 1;
-    if (a.cores === b.cores) matched += 1;
-  }
-  if (a.memoryGb !== null && a.memoryGb !== void 0 && b.memoryGb !== null && b.memoryGb !== void 0) {
-    comparable += 1;
-    if (a.memoryGb === b.memoryGb) matched += 1;
+  const tampered = s.navigatorTampering === true || i.navigatorTampering === true;
+  if (!tampered) {
+    if (a.cores !== null && a.cores !== void 0 && b.cores !== null && b.cores !== void 0) {
+      comparable += 1;
+      if (a.cores === b.cores) matched += 1;
+    }
+    if (a.memoryGb !== null && a.memoryGb !== void 0 && b.memoryGb !== null && b.memoryGb !== void 0) {
+      comparable += 1;
+      if (a.memoryGb === b.memoryGb) matched += 1;
+    }
+    const osA = str(a.osFamily).toLowerCase();
+    const osB = str(b.osFamily).toLowerCase();
+    if (osA && osB) {
+      comparable += 1;
+      if (osA === osB) matched += 1;
+    }
   }
   return comparable === 0 ? null : matched / comparable;
 }
@@ -5635,7 +5693,7 @@ var FAMILY_KERNELS = {
   fontPrefs: (s, i) => fontPrefsSim(s, i),
   misc: (s, i) => miscSim(s, i)
 };
-var HARD_VIOLATION_OS = "os_family_mismatch";
+var SOFT_VIOLATION_OS = "os_family_mismatch";
 var HARD_VIOLATION_ARCH = "cpu_arch_mismatch";
 var VIOLATION_DOWNGRADE = "version_downgrade_anomaly";
 var NOTE_DRIFT = "version_upgrade_drift_allowed";
@@ -5752,7 +5810,8 @@ function compareFingerprints(stored, incoming, mode) {
   const archB = normalizeArch(str(i.cpu?.arch));
   const osMismatch = Boolean(osA && osB && osA !== osB);
   const archMismatch = Boolean(archA && archB && archA !== archB);
-  if (osMismatch) violations.push(HARD_VIOLATION_OS);
+  const navigatorTamperingConfirmed = s.navigatorTampering === true || i.navigatorTampering === true;
+  if (osMismatch && !navigatorTamperingConfirmed) violations.push(SOFT_VIOLATION_OS);
   if (archMismatch) violations.push(HARD_VIOLATION_ARCH);
   const perFamily = blankPerFamily(weights);
   let weighted = 0;
@@ -5773,7 +5832,7 @@ function compareFingerprints(stored, incoming, mode) {
   }
   const matchScore = weightSum > 0 ? round3(weighted / weightSum * 100) : 0;
   let veto = false;
-  if (safeMode !== "engine-only" && (osMismatch || archMismatch)) veto = true;
+  if (safeMode !== "engine-only" && archMismatch) veto = true;
   if (safeMode !== "engine-only" && violations.indexOf(VIOLATION_DOWNGRADE) !== -1) veto = true;
   const threshold = MODE_THRESHOLDS[safeMode];
   let match = !veto && matchScore >= threshold;
@@ -6206,7 +6265,7 @@ function normalizeComparison(raw) {
   return { score, violations, engineMode };
 }
 var NEUTRAL_COMPARISON = { score: 0, violations: [], engineMode: null };
-function engineInput(profile) {
+function engineInput(profile, navigatorTampering) {
   const source = profile ?? {};
   const adapted = { ...source };
   const timezone = source["timezone"];
@@ -6214,13 +6273,23 @@ function engineInput(profile) {
   if ((timezone === null || timezone === void 0 || typeof timezone === "string") && timezoneSignals && typeof timezoneSignals === "object") {
     adapted["timezone"] = timezoneSignals;
   }
+  const osFamily = normalizeText2(source["os"]?.family);
+  if (osFamily) {
+    const cpu = source["cpu"] ?? {};
+    adapted["cpu"] = { ...cpu, osFamily: cpu["osFamily"] ?? osFamily };
+  }
+  if (navigatorTampering === true) {
+    adapted["navigatorTampering"] = true;
+  } else {
+    delete adapted["navigatorTampering"];
+  }
   return adapted;
 }
-async function runEngine(incoming, stored) {
+async function runEngine(incoming, stored, navigatorTampering) {
   const engine = compareFingerprints;
   if (typeof engine !== "function") return NEUTRAL_COMPARISON;
-  const storedInput = engineInput(stored);
-  const incomingInput = engineInput(incoming);
+  const storedInput = engineInput(stored, false);
+  const incomingInput = engineInput(incoming, navigatorTampering);
   const pickMode = () => {
     try {
       const mode = bestMode(storedInput, incomingInput);
@@ -6462,7 +6531,11 @@ async function resolveVisitor(db2, input) {
         }
         continue;
       }
-      const { score, violations, engineMode } = await runEngine(profile, stored.profile);
+      const { score, violations, engineMode } = await runEngine(
+        profile,
+        stored.profile,
+        input.navigatorTampering === true
+      );
       if (violations.includes("version_downgrade_anomaly")) continue;
       const tier = tierForEngineMode(engineMode) || tierForScore(score);
       if (!tier || score < tier.min) continue;
@@ -7606,6 +7679,192 @@ function decideVerdictTier(input) {
     label: "Unverified / Passive Session",
     protocol_inspection_state
   };
+}
+
+// src/lib/vmIntegrity.ts
+var HYPERVISOR_SIGNATURES = [
+  { pattern: /vmware|svga3d/i, label: "VMware SVGA3D virtual GPU" },
+  { pattern: /virtualbox|\bvbox\b/i, label: "Oracle VirtualBox virtual GPU" },
+  { pattern: /qemu|\bkvm\b|virtio|virgl|bochs/i, label: "QEMU / KVM / VirtIO virtual GPU" },
+  { pattern: /parallels/i, label: "Parallels virtual GPU" },
+  { pattern: /hyper-?v|microsoft remote display/i, label: "Microsoft Hyper-V remote display" },
+  { pattern: /citrix|\bxen\b/i, label: "Citrix / Xen virtual GPU" }
+];
+var SOFTWARE_SIGNATURES = [
+  { pattern: /swiftshader|subzero|0x0000c0de/i, label: "SwiftShader software rasteriser" },
+  { pattern: /llvmpipe|softpipe|mesa offscreen/i, label: "Mesa software rasteriser (llvmpipe/softpipe)" },
+  { pattern: /software rasterizer|software renderer|software rendering/i, label: "generic software rasteriser" },
+  { pattern: /basic render driver|microsoft basic render/i, label: "Microsoft Basic Render Driver (software)" },
+  { pattern: /apple software renderer/i, label: "Apple software renderer" }
+];
+var SILICON_SIGNATURES = [
+  { pattern: /nvidia|geforce|quadro|\brtx\b|\bgtx\b/i, label: "NVIDIA silicon" },
+  { pattern: /radeon|\bamd\b/i, label: "AMD Radeon silicon" },
+  { pattern: /\bintel\b|iris|uhd graphics|hd graphics|arc graphics/i, label: "Intel silicon" },
+  { pattern: /apple m[1-9]|apple gpu/i, label: "Apple Silicon" },
+  { pattern: /adreno|mali|powervr|videocore|imagination/i, label: "mobile GPU silicon" }
+];
+function safeText(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function safeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function getField(bag, key) {
+  try {
+    if (bag && typeof bag === "object") return bag[key];
+  } catch {
+  }
+  return void 0;
+}
+function readText(bag, key) {
+  try {
+    return safeText(getField(bag, key));
+  } catch {
+    return "";
+  }
+}
+function readNumber(bag, key) {
+  try {
+    return safeNumber(getField(bag, key));
+  } catch {
+    return null;
+  }
+}
+function findMatch(signature, rules) {
+  for (const rule of rules) {
+    try {
+      if (rule.pattern.test(signature)) return rule.label;
+    } catch {
+    }
+  }
+  return null;
+}
+function withheld(reasons) {
+  return {
+    virtual_machine: null,
+    software_renderer: false,
+    confidence: "low",
+    classification: "unknown",
+    reasons: reasons.length ? reasons : ["VM verdict withheld: no usable evidence"],
+    virtualisation_assertion: "likely_not_proven"
+  };
+}
+function resolveVmIntegrity(input = {}) {
+  try {
+    const bag = input && typeof input === "object" ? input : {};
+    const vendor = readText(bag, "gpuVendor");
+    const renderer = readText(bag, "gpuRenderer");
+    const signature = `${vendor} ${renderer}`.trim().toLowerCase();
+    const reasons = [];
+    const limits = getField(bag, "webgpuLimits");
+    const cores = readNumber(bag, "cores");
+    const memory = readNumber(bag, "memory");
+    const audioSampleRate = readNumber(bag, "audioSampleRate");
+    const audioOutputLatency = readNumber(bag, "audioOutputLatency");
+    const maxChannelCount = readNumber(bag, "maxChannelCount");
+    const jitter = readNumber(bag, "renderedFramesJitter");
+    const webgpuMaxTexture = readNumber(limits, "maxTextureDimension2D");
+    const webgpuMaxBuffer = readNumber(limits, "maxBufferSize");
+    const weakNotes = [];
+    if (cores !== null && cores > 0 && cores <= 2) weakNotes.push(`low core count (${cores})`);
+    if (memory !== null && memory >= 0 && memory <= 2) weakNotes.push(`low memory (${memory}GB)`);
+    if (audioSampleRate !== null && audioSampleRate > 0 && audioSampleRate !== 44100 && audioSampleRate !== 48e3) {
+      weakNotes.push(`atypical audio sample rate (${audioSampleRate}Hz)`);
+    }
+    if (audioOutputLatency !== null && (audioOutputLatency <= 0 || audioOutputLatency > 0.5)) {
+      weakNotes.push(`atypical audio output latency (${audioOutputLatency}s)`);
+    }
+    if (maxChannelCount !== null && (maxChannelCount <= 0 || maxChannelCount > 32)) {
+      weakNotes.push(`atypical max channel count (${maxChannelCount})`);
+    }
+    if (jitter !== null && jitter > 0.05) weakNotes.push(`elevated rendered-frame jitter (${jitter})`);
+    if (webgpuMaxTexture !== null && webgpuMaxTexture > 0 && webgpuMaxTexture < 4096) {
+      weakNotes.push(`low WebGPU maxTextureDimension2D (${webgpuMaxTexture})`);
+    }
+    if (webgpuMaxBuffer !== null && webgpuMaxBuffer > 0 && webgpuMaxBuffer < 268435456) {
+      weakNotes.push(`low WebGPU maxBufferSize (${webgpuMaxBuffer})`);
+    }
+    if (weakNotes.length) {
+      reasons.push(`Weak environment hints (never a VM or physical claim on their own): ${weakNotes.join("; ")}`);
+    }
+    const vmLabel = findMatch(signature, HYPERVISOR_SIGNATURES);
+    const swLabel = findMatch(signature, SOFTWARE_SIGNATURES);
+    const siliconLabel = findMatch(signature, SILICON_SIGNATURES);
+    const software_renderer = swLabel !== null;
+    if (vmLabel) {
+      reasons.push(`Hypervisor GPU signature matched: ${vmLabel}`);
+      if (software_renderer) {
+        reasons.push(`Software rasteriser also present (${swLabel}); recorded, VM verdict driven by hypervisor signature`);
+      }
+      reasons.push("virtualisation_confirmed: hypervisor GPU signature (direct evidence)");
+      return {
+        virtual_machine: true,
+        software_renderer,
+        confidence: "high",
+        classification: "hypervisor",
+        reasons,
+        virtualisation_assertion: "virtualisation_confirmed"
+      };
+    }
+    if (swLabel) {
+      reasons.push(`Software rasteriser signature matched: ${swLabel}`);
+      if (siliconLabel) {
+        reasons.push(`A manufacturer-sounding token (${siliconLabel}) was seen but is overridden by the software rasteriser signature`);
+      }
+      if (weakNotes.length > 0) {
+        reasons.push(
+          `virtualisation_confirmed: software rasteriser + ${weakNotes.length} independent environment-coherence signal(s) agree (>= 2 independent signals)`
+        );
+        return {
+          virtual_machine: true,
+          software_renderer: true,
+          confidence: "high",
+          classification: "software_renderer",
+          reasons,
+          virtualisation_assertion: "virtualisation_confirmed"
+        };
+      }
+      reasons.push("likely_not_proven: software rendering alone is NOT virtual-machine proof; virtual_machine withheld as null");
+      return {
+        virtual_machine: null,
+        software_renderer: true,
+        confidence: "high",
+        classification: "software_renderer",
+        reasons,
+        virtualisation_assertion: "likely_not_proven"
+      };
+    }
+    if (siliconLabel) {
+      reasons.push(`Manufacturer GPU silicon reported: ${siliconLabel}`);
+      if (weakNotes.length) {
+        reasons.push('likely_not_proven: environment-coherence signals fired, so virtual_machine is withheld rather than a plain physical "no"');
+        reasons.push("Constrained/atypical environment hints lower confidence; physical verdict is not asserted confidently");
+        return {
+          virtual_machine: null,
+          software_renderer: false,
+          confidence: "low",
+          classification: "physical",
+          reasons,
+          virtualisation_assertion: "likely_not_proven"
+        };
+      }
+      reasons.push("Physical verdict capped at medium confidence; hypervisor/software strings are spoofable claims, not anchors");
+      return {
+        virtual_machine: false,
+        software_renderer: false,
+        confidence: "medium",
+        classification: "physical",
+        reasons,
+        virtualisation_assertion: "physical_asserted"
+      };
+    }
+    reasons.push("No hypervisor, software-rasteriser, or manufacturer-silicon signature found");
+    reasons.push("Absence of VM evidence is never a confident physical claim; verdict withheld as unknown");
+    return withheld(reasons);
+  } catch {
+    return withheld(["Resolver guard: hostile input caused an internal error; verdict withheld as unknown"]);
+  }
 }
 
 // src/lib/agentFeedSnapshots.ts
@@ -14936,6 +15195,21 @@ async function verifyWebBotAuth(opts) {
   }
 }
 
+// src/lib/networkTruth.ts
+var NET_FLAG_VPN = 1;
+var NET_FLAG_DATACENTER = 2;
+var NET_FLAG_PROXY = 4;
+var NET_FLAG_TOR = 8;
+var NET_FLAG_BAD_IP = 16;
+function usableNetFlags(value) {
+  try {
+    if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) return 0;
+    return value;
+  } catch {
+    return 0;
+  }
+}
+
 // src/lib/proxyTruth.ts
 var RESIDENTIAL_ASN_TOKENS = [
   "residential",
@@ -14993,6 +15267,7 @@ function resolveProxyDetails(input = {}) {
   let vpn;
   let asnType;
   let asn;
+  let networkFlags;
   try {
     datacenterResult = source.datacenterResult;
     verifiedGoodBot = source.verifiedGoodBot;
@@ -15000,21 +15275,32 @@ function resolveProxyDetails(input = {}) {
     vpn = source.vpn;
     asnType = source.asnType;
     asn = source.asn;
+    networkFlags = source.networkFlags;
   } catch {
     datacenterResult = verifiedGoodBot = knownProxyPrefix = vpn = asnType = asn = void 0;
+    networkFlags = void 0;
   }
-  const datacenterEvidence = datacenterResult === true && verifiedGoodBot !== true;
+  const flags = usableNetFlags(networkFlags);
+  const netDc = (flags & NET_FLAG_DATACENTER) !== 0;
+  const netVpn = (flags & NET_FLAG_VPN) !== 0;
+  const netTor = (flags & NET_FLAG_TOR) !== 0;
+  const netBadIp = (flags & NET_FLAG_BAD_IP) !== 0;
+  const netProxy = (flags & NET_FLAG_PROXY) !== 0;
+  const datacenterEvidence = (datacenterResult === true || netDc) && verifiedGoodBot !== true;
   const hasKnownProxyPrefix = knownProxyPrefix === true;
   const residentialAsn = isResidentialAsnType(asnType);
   const residentialEvidence = hasKnownProxyPrefix || residentialAsn;
-  const vpnEvidence = vpn === true;
+  const torEvidence = netTor;
+  const vpnEvidence = vpn === true || netVpn;
   const reasons = [];
   let proxyType;
   let confidence;
+  let torBranchTaken = false;
   if (datacenterEvidence) {
     proxyType = "data_center";
     confidence = "high";
-    reasons.push("datacenterResult=true with no verified good-bot exemption");
+    if (datacenterResult === true) reasons.push("datacenterResult=true with no verified good-bot exemption");
+    if (netDc) reasons.push("CIDR table DATACENTER flag (netIntelTable) with no verified good-bot exemption");
     const asnValue = usableAsn(asn);
     if (asnValue !== null) reasons.push(`ASN ${asnValue}`);
     if (isDatacenterAsnType(asnType)) reasons.push("ASN type is hosting/datacenter");
@@ -15025,26 +15311,41 @@ function resolveProxyDetails(input = {}) {
     if (residentialAsn) reasons.push(`residential ASN type "${normalizeLabel(asnType)}"`);
     const asnValue = usableAsn(asn);
     if (asnValue !== null) reasons.push(`ASN ${asnValue}`);
+  } else if (torEvidence) {
+    proxyType = null;
+    confidence = "high";
+    torBranchTaken = true;
+    reasons.push("tor exit node evidence from CIDR table TOR flag (netIntelTable)");
   } else if (vpnEvidence) {
     proxyType = null;
     confidence = "medium";
-    reasons.push("VPN/relay signal present but proxy type is not classifiable");
+    reasons.push(
+      netVpn && vpn !== true ? "CIDR table VPN flag present but proxy type is not classifiable" : "VPN/relay signal present but proxy type is not classifiable"
+    );
   } else {
     proxyType = null;
     confidence = "low";
     reasons.push("no proxy evidence among supplied signals");
   }
-  if (verifiedGoodBot === true && datacenterResult === true && !datacenterEvidence) {
+  if (verifiedGoodBot === true && (datacenterResult === true || netDc) && !datacenterEvidence) {
     reasons.push("data_center flag suppressed by verified good-bot exemption");
   }
   if (datacenterEvidence && residentialEvidence) {
     reasons.push(hasKnownProxyPrefix ? "residential known-proxy-prefix signal also present (data_center takes precedence)" : `residential ASN type "${normalizeLabel(asnType)}" also present (data_center takes precedence)`);
   }
+  if (torEvidence && !torBranchTaken) {
+    reasons.push("CIDR table TOR flag also present (more specific label takes precedence)");
+  }
+  if (netProxy) reasons.push("CIDR table PROXY flag present (evidence only)");
+  if (netBadIp) reasons.push("blocklist evidence present (CIDR table BAD_IP flag, ipsum level 3)");
   return {
-    proxy: datacenterEvidence || residentialEvidence || vpnEvidence,
+    proxy: datacenterEvidence || residentialEvidence || torEvidence || vpnEvidence,
     proxy_type: proxyType,
     confidence,
-    reason: reasons.join("; ")
+    reason: reasons.join("; "),
+    tor_exit: torEvidence,
+    blocklisted: netBadIp,
+    network_flags: flags
   };
 }
 
@@ -15073,9 +15374,24 @@ function safeDefaults(note) {
     os_mismatch: false,
     ml_prediction: false,
     origin_country: null,
-    reasons: [note]
+    reasons: [note],
+    network_flags: 0,
+    network_evidence: {
+      vpn_cidr: false,
+      datacenter_cidr: false,
+      proxy_cidr: false,
+      tor_exit: false,
+      bad_ip: false
+    }
   };
 }
+var NO_NETWORK_EVIDENCE = Object.freeze({
+  vpn_cidr: false,
+  datacenter_cidr: false,
+  proxy_cidr: false,
+  tor_exit: false,
+  bad_ip: false
+});
 function resolveVpnMethods(input) {
   try {
     const src = asObject(input, EMPTY_INPUT);
@@ -15110,11 +15426,24 @@ function resolveVpnMethods(input) {
         "canonicalMismatch=false hint ignored: canonical timezone resolution confirmed a mismatch"
       );
     }
-    const publicVpn = isTrue(src.publicVpn);
+    const networkFlags = usableNetFlags(src.networkFlags);
+    const networkEvidence = networkFlags ? {
+      vpn_cidr: (networkFlags & NET_FLAG_VPN) !== 0,
+      datacenter_cidr: (networkFlags & NET_FLAG_DATACENTER) !== 0,
+      proxy_cidr: (networkFlags & NET_FLAG_PROXY) !== 0,
+      tor_exit: (networkFlags & NET_FLAG_TOR) !== 0,
+      bad_ip: (networkFlags & NET_FLAG_BAD_IP) !== 0
+    } : NO_NETWORK_EVIDENCE;
+    if (networkEvidence.vpn_cidr) reasons.push("public_vpn corroborated by CIDR table VPN flag (netIntelTable)");
+    if (networkEvidence.datacenter_cidr) reasons.push("datacenter/hosting CIDR flag present (evidence only, never a VPN claim)");
+    if (networkEvidence.proxy_cidr) reasons.push("proxy CIDR flag present (evidence only)");
+    if (networkEvidence.tor_exit) reasons.push("tor_exit=true from CIDR table Tor exit list");
+    if (networkEvidence.bad_ip) reasons.push("bad_ip=true from CIDR table abuse feed (ipsum level 3)");
+    const publicVpn = isTrue(src.publicVpn) || networkEvidence.vpn_cidr;
     const relay = isTrue(src.relay);
     const osMismatch = isTrue(src.osMismatch);
     const mlPrediction = isTrue(src.mlPrediction);
-    if (publicVpn) reasons.push("public_vpn=true from verified publicVpn flag");
+    if (isTrue(src.publicVpn)) reasons.push("public_vpn=true from verified publicVpn flag");
     if (relay) reasons.push("relay=true from verified relay flag");
     if (osMismatch) reasons.push("os_mismatch=true from verified osMismatch flag");
     if (mlPrediction) reasons.push("ml_prediction=true from verified mlPrediction flag");
@@ -15131,7 +15460,9 @@ function resolveVpnMethods(input) {
       os_mismatch: osMismatch,
       ml_prediction: mlPrediction,
       origin_country: originCountry,
-      reasons
+      reasons,
+      network_flags: networkFlags,
+      network_evidence: networkEvidence
     };
   } catch {
     return safeDefaults("resolveVpnMethods: unexpected input; returning safe defaults");
@@ -15144,7 +15475,7 @@ var DEFAULT_MAX_AGE_MS = 65e3;
 function finiteNumber2(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
-function safeText(value) {
+function safeText2(value) {
   return typeof value === "string" && value.trim() ? value.trim() : "";
 }
 function parseUrl(value) {
@@ -15175,10 +15506,10 @@ function refererCompatible(header, client) {
 }
 function checkStrictOrigin(input) {
   const bag = input && typeof input === "object" ? input : {};
-  const originText = safeText(bag.origin);
-  const refererText = safeText(bag.referer);
-  const clientUrlText = safeText(bag.clientUrl);
-  const clientReferrerText = safeText(bag.clientReferrer);
+  const originText = safeText2(bag.origin);
+  const refererText = safeText2(bag.referer);
+  const clientUrlText = safeText2(bag.clientUrl);
+  const clientReferrerText = safeText2(bag.clientReferrer);
   const notes = [];
   if (bag.nowMs !== void 0 && finiteNumber2(bag.nowMs) === null) {
     notes.push("invalid nowMs ignored");
@@ -15815,6 +16146,9 @@ var HIGH_END_RENDERER_PATTERN = /\brtx\b|\bgtx\b|geforce|radeon\s*(rx|pro)|quadr
 var STEALTH_TEMPLATE_RENDERER_PATTERN = /intel\s+iris\s+opengl\s+engine|intel\s+opengl\s+engine/i;
 var GENERIC_MODEL_PATTERN = /iris\s+opengl\s+engine|opengl\s+engine|\bgeneric\b|\bbasic\b|\bunknown\b|\bstandard\b|\b(na|n\/a)\b/i;
 var HARDWARE_GPU_PATTERN = /nvidia|geforce|quadro|radeon|\bamd\b|\bintel\b|iris|uhd graphics|hd graphics|arc graphics|apple m[1-9]|adreno|mali|powervr|videocore|apple gpu/i;
+var CLAIMED_HARDWARE_FAMILY_PATTERN = /apple\s*m[1-9]\b|\bnvidia\b|geforce|quadro|\bradeon\b|\bintel\b[\s\S]{0,24}\b(?:uhd|iris|hd graphics|arc)\b/i;
+var APPLE_SILICON_CLAIM_PATTERN = /\bapple\s*m[1-9]\b|\bapple gpu\b/i;
+var SOFTWARE_CAVEAT_PATTERN = /swiftshader|llvmpipe|softpipe|software[-_ ]?(?:render|raster|graphics)|basic render/i;
 var CONSTANT_WEBGL_STRINGS = /* @__PURE__ */ new Set([
   "webkit webgl",
   "webkit",
@@ -15863,6 +16197,27 @@ function isConstantWebGLString(value) {
 function isIntelIncVendor(value) {
   return /^intel\s+inc\.?$/i.test(value.trim());
 }
+function softwareCaveatObserved(value) {
+  try {
+    if (value === true) return true;
+    if (typeof value === "string") return SOFTWARE_CAVEAT_PATTERN.test(value);
+  } catch {
+  }
+  return false;
+}
+function platformPersona(value) {
+  try {
+    const token2 = normalize(typeof value === "string" ? value : "");
+    if (!token2) return null;
+    if (/mac(?:os|intosh)?\b|os ?x|darwin|\bios\b|ipad|iphone/.test(token2)) return "apple";
+    if (/win(?:dows|32|64)?\b|\bnt\b/.test(token2)) return "windows";
+    if (/linux|cros|chrome ?os|ubuntu|debian|fedora/.test(token2)) return "linux";
+    if (/android/.test(token2)) return "android";
+    return "other";
+  } catch {
+    return null;
+  }
+}
 function shaderPrecisionStrength(profile) {
   const token2 = normalize(profile);
   if (!token2) return "unknown";
@@ -15895,7 +16250,36 @@ function resolveGpuTruthState(input = {}) {
     const effectiveVendor = unmaskedVendorPresent ? unmaskedVendor : vendor;
     const signature = `${vendor} ${renderer} ${unmaskedVendor} ${unmaskedRenderer}`;
     const precision = shaderPrecisionStrength(shaderPrecisionProfile);
-    if (SOFTWARE_RENDERER_PATTERN.test(signature) || SOFTWARE_VENDOR_PATTERN.test(vendor.trim()) || SOFTWARE_VENDOR_PATTERN.test(unmaskedVendor.trim())) {
+    const caveat = readField3(source, "softwareRendererCaveat");
+    const claimedPlatformOsRaw = readField3(source, "claimedPlatformOs") ?? readField3(source, "claimedOs");
+    const softwareEvidence = SOFTWARE_RENDERER_PATTERN.test(signature) || SOFTWARE_VENDOR_PATTERN.test(vendor.trim()) || SOFTWARE_VENDOR_PATTERN.test(unmaskedVendor.trim()) || softwareCaveatObserved(caveat);
+    const hardwareClaim = CLAIMED_HARDWARE_FAMILY_PATTERN.test(effectiveRenderer);
+    if (hardwareClaim && unmaskedRendererPresent && softwareEvidence) {
+      const softwareSurface = [vendor, renderer, unmaskedVendor, unmaskedRenderer].find(
+        (value) => value && SOFTWARE_RENDERER_PATTERN.test(value)
+      );
+      const observed = caveat !== void 0 && caveat !== null && softwareCaveatObserved(caveat) ? `collector software-renderer caveat (${asString(caveat) || "flag"})` : `software-rasteriser signature on a WebGL surface ("${softwareSurface ?? "software backend"}")`;
+      return {
+        state: "spoofed_suspect",
+        answerUnreliable: true,
+        reasons: unique([
+          `claimed-vs-observed: unmasked renderer claims hardware "${effectiveRenderer}" but ${observed}`,
+          "claimed-hardware-contradicted-by-software-renderer-evidence"
+        ])
+      };
+    }
+    const persona = platformPersona(claimedPlatformOsRaw);
+    if (unmaskedRendererPresent && APPLE_SILICON_CLAIM_PATTERN.test(effectiveRenderer) && (persona === "windows" || persona === "linux" || persona === "android")) {
+      return {
+        state: "spoofed_suspect",
+        answerUnreliable: true,
+        reasons: unique([
+          `claimed-vs-observed: unmasked renderer claims Apple Silicon "${effectiveRenderer}" but the claimed platform persona is ${persona}`,
+          "claimed-apple-silicon-contradicts-platform-persona"
+        ])
+      };
+    }
+    if (softwareEvidence) {
       const reasons = [
         "software-rasteriser-signature-detected",
         "software-rendering-is-not-a-virtual-machine-verdict"
@@ -16108,6 +16492,7 @@ function resolveIdbDurabilityTruth(input = {}) {
   let persistedGrant = false;
   let isolatedContext = false;
   let opfsCorroboration = false;
+  let persistedGrantAbsent = false;
   try {
     const raw = source.ratio;
     if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) ratio = raw;
@@ -16115,42 +16500,51 @@ function resolveIdbDurabilityTruth(input = {}) {
     persistedGrant = bool(source.persistedGrant);
     isolatedContext = bool(source.isolatedContext);
     opfsCorroboration = bool(source.opfsCorroboration);
+    persistedGrantAbsent = bool(source.persistedGrantAbsent);
   } catch {
     ratio = null;
     highVariance = false;
     persistedGrant = false;
     isolatedContext = false;
     opfsCorroboration = false;
+    persistedGrantAbsent = false;
   }
   const reasons = [];
   if (persistedGrant || isolatedContext) {
     reasons.push(persistedGrant ? "persistent-storage grant veto" : "isolated/partitioned storage context veto");
-    return { incognito: false, confidence: "low", rule: "vetoed", reasons };
+    return { incognito: false, confidence: "low", rule: "vetoed", corroboratedBy: null, reasons };
   }
   if (ratio === null) {
     reasons.push("no finite IDB durability ratio");
-    return { incognito: false, confidence: "low", rule: "inconclusive", reasons };
+    return { incognito: false, confidence: "low", rule: "inconclusive", corroboratedBy: null, reasons };
   }
   if (ratio <= STRONG_RAM_RATIO_MAX) {
+    if (opfsCorroboration || persistedGrantAbsent) {
+      const corroboratedBy = opfsCorroboration ? "opfs_error_path" : "persisted_grant_absence";
+      reasons.push(
+        `strict/relaxed ratio ${ratio} <= ${STRONG_RAM_RATIO_MAX}: RAM-backed off-the-record store corroborated by ${corroboratedBy === "opfs_error_path" ? "the OPFS/error path" : "a measured persistent-grant absence"}`
+      );
+      return { incognito: true, confidence: "high", rule: "strong_ram_signature", corroboratedBy, reasons };
+    }
     reasons.push(
-      `strict/relaxed ratio ${ratio} <= ${STRONG_RAM_RATIO_MAX}: RAM-backed off-the-record store`
+      `ratio ${ratio} <= ${STRONG_RAM_RATIO_MAX} but neither the OPFS/error path nor a measured persistent-grant absence corroborates it`
     );
-    return { incognito: true, confidence: "high", rule: "strong_ram_signature", reasons };
+    return { incognito: false, confidence: "low", rule: "ram_band_unverified", corroboratedBy: null, reasons };
   }
   if (!highVariance && opfsCorroboration && ratio <= IDB_NORMAL_RATIO_MIN) {
     reasons.push(
       `ratio ${ratio} in deadband (<= ${IDB_NORMAL_RATIO_MIN}) with independent private-mode corroboration`
     );
-    return { incognito: true, confidence: "high", rule: "corroborated_private", reasons };
+    return { incognito: true, confidence: "high", rule: "corroborated_private", corroboratedBy: "opfs_error_path", reasons };
   }
   if (ratio > IDB_NORMAL_RATIO_MIN) {
     reasons.push(`strict/relaxed ratio ${ratio} > ${IDB_NORMAL_RATIO_MIN}: disk-backed profile`);
-    return { incognito: false, confidence: "high", rule: "disk_backed", reasons };
+    return { incognito: false, confidence: "high", rule: "disk_backed", corroboratedBy: null, reasons };
   }
   reasons.push(
     `ratio ${ratio} in deadband${highVariance ? " with high variance" : ""} and no decisive corroboration`
   );
-  return { incognito: false, confidence: "low", rule: "deadband", reasons };
+  return { incognito: false, confidence: "low", rule: "deadband", corroboratedBy: null, reasons };
 }
 
 // src/lib/riskEvidenceExtra.ts
@@ -16815,7 +17209,7 @@ function isRecord(value) {
     return false;
   }
 }
-function safeText2(value, maxLength) {
+function safeText3(value, maxLength) {
   try {
     if (typeof value !== "string") return "";
     const text = value.trim();
@@ -16827,7 +17221,7 @@ function safeText2(value, maxLength) {
   }
 }
 function genuineProvider(value) {
-  const text = safeText2(value, 120);
+  const text = safeText3(value, 120);
   return text || void 0;
 }
 function genuineObservationTime(value) {
@@ -16881,9 +17275,9 @@ function buildNetworkTruthShadow(input) {
     let quicRtt;
     let tcpRttIsZero = false;
     try {
-      httpProtocol = safeText2(edge?.httpProtocol, 64);
-      edgeL4 = safeText2(edge?.edgeL4, 32);
-      colo = safeText2(edge?.colo, 16);
+      httpProtocol = safeText3(edge?.httpProtocol, 64);
+      edgeL4 = safeText3(edge?.edgeL4, 32);
+      colo = safeText3(edge?.colo, 16);
       const rawTcp = edge?.clientTcpRtt;
       const rawQuic = edge?.clientQuicRtt;
       tcpRtt = positiveRtt(rawTcp);
@@ -16933,7 +17327,7 @@ function buildNetworkTruthShadow(input) {
     let lightDistance;
     let countryLabel;
     try {
-      countryLabel = geo ? safeText2(geo.countryCode, 80) || safeText2(geo.country, 80) || void 0 : void 0;
+      countryLabel = geo ? safeText3(geo.countryCode, 80) || safeText3(geo.country, 80) || void 0 : void 0;
     } catch {
       countryLabel = void 0;
     }
@@ -21920,6 +22314,10 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
   const verifiedProxyRelay = detectProxyHeaders(requestContext.headers, location.publicIp).detected;
   const concreteVpnEvidence = commercialVpnProvider || Boolean(requestContext.torExitNode || requestContext.torRelay) || verifiedProxyRelay;
   const shadowVpnVerdict = resolveVpnMethods({
+    // Compiled net-intel bitmask sealed by the Worker (VPN/DC/PROXY/TOR/BAD_IP).
+    // Additive evidence only — the resolver's own restraints (no TZ->VPN, no
+    // datacenter->residential-proxy) remain the law of this verdict.
+    networkFlags: requestContext.edgeNetworkFlags?.netFlags ?? null,
     browserTimezone,
     ipTimezone,
     canonicalMismatch: hasTzMismatch,
@@ -22021,12 +22419,12 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
   const ipBlocklisted = Boolean(requestContext.ipBlocklisted);
   const ipBlocklistReasons = Array.isArray(requestContext.ipBlocklistReasons) ? requestContext.ipBlocklistReasons.filter((reason) => typeof reason === "string" && reason.trim().length > 0).map((reason) => reason.trim().slice(0, 180)).slice(0, 5) : [];
   let persistenceMode = "First-Party Cookie";
-  if (recognitionSource === "Hardware Fingerprint (Cookie-less / Incognito)") {
+  if (recognitionSource === "Hardware Fingerprint (Cookie-less / Incognito)" || recognitionSource === "Hardware Identity Index (Re-link)") {
     persistenceMode = "Hardware ID Recovered";
   } else if (incognitoLikely) {
     persistenceMode = "Private / Restricted Storage";
   }
-  const incognitoOrCleared = Boolean(raw?.incognitoOrCleared) || recognitionSource === "Hardware Fingerprint (Cookie-less / Incognito)" || persistenceMode === "Hardware ID Recovered";
+  const incognitoOrCleared = Boolean(raw?.incognitoOrCleared) || recognitionSource === "Hardware Fingerprint (Cookie-less / Incognito)" || recognitionSource === "Hardware Identity Index (Re-link)" || persistenceMode === "Hardware ID Recovered";
   const clientReportedIncognito = incognitoLikely;
   const isIncognito = clientReportedIncognito;
   const incognitoMethod = humanIncognitoMethod(
@@ -22074,7 +22472,7 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
   const rawBotStatus = (
     // A named agent is ALWAYS shown by its exact registry name, including when its claim
     // failed verification — the identity badge (Spoofed / Unverified) carries that fact.
-    registryAgent ? registryDisplay(registryAgent, registryIdentity).label : stealthAutomation || botSubtype === "bad_bot" ? headlessAutomation ? "Headless Browser Automation" : "Stealth Automation" : aiAgent?.detected && aiAgent.agentName ? aiAgent.agentName : botSubtype === "ai_agent" ? automationLabel || "AI Agent" : botSubtype === "good_bot" ? automationLabel || "Search Crawler" : "Verified Human"
+    registryAgent ? registryDisplay(registryAgent, registryIdentity).label : stealthAutomation || botSubtype === "bad_bot" ? headlessAutomation ? "Headless Browser Automation" : "Stealth Automation" : aiAgent?.detected && aiAgent.agentName ? aiAgent.agentName : botSubtype === "ai_agent" ? automationLabel || "AI Agent" : botSubtype === "good_bot" ? automationLabel || "Search Crawler" : "Unverified / Passive Session"
   );
   const botStatus = crispBotStatus(rawBotStatus, tileRuntimeOs);
   const aiAgentDetail = aiAgent?.detected && aiAgent.agentName ? `${aiAgent.agentName} \u2014 ${aiAgent.operator}${aiAgent.executionMode ? ` \xB7 ${aiAgent.executionMode}` : ""} \xB7 ${aiAgent.confidence}${aiAgent.verified ? " (verified)" : ""}: ${aiAgent.evidence[0] || "agent identity attributed from request headers"}` : "";
@@ -22082,9 +22480,9 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
     (line) => /CIDR|FCrDNS|signature|SAIL|Web Bot Auth/i.test(line)
   ) || aiAgent.evidence[0] || "agent identity attributed from request headers"}` : "";
   const botDetail = scrubOsClaim(
-    stealthAutomation ? `${hardAutomationReasons.join("; ") || "Stealth / anti-detect automation runtime detected"} \u2014 hard automation artifact, never a verified human` : botSubtype === "human" && !aiAgent?.detected ? developerToolsAttached ? `Verified human interactive session \xB7 ${// Only STRONG protocol proof may say "CDP attached". A weak runtime leak / Error
+    stealthAutomation ? `${hardAutomationReasons.join("; ") || "Stealth / anti-detect automation runtime detected"} \u2014 hard automation artifact, never a verified human` : botSubtype === "human" && !aiAgent?.detected ? developerToolsAttached ? `Unverified / passive session \xB7 ${// Only STRONG protocol proof may say "CDP attached". A weak runtime leak / Error
     // preview is developer-tools telemetry and must never claim a CDP attachment.
-    requestContext.strongCdpProof ? "CDP protocol attached; no docked DevTools UI" : "developer tools / inspector probe attached (no CDP protocol proof)"}${raw?.automationEnvironment && raw.automationEnvironment !== "none" ? ` (${raw.automationEnvironment})` : ""}` : "Verified human interactive session" : registryBotDetail ? registryBotDetail : aiAgentDetail ? aiAgentDetail : botSubtype === "ai_agent" ? `${botClassification.provider} ${botClassification.label} \u2014 ${botClassification.reasons[0] || KNOWN_AI_CRAWLER_REASON}` : botSubtype === "good_bot" ? `${botClassification.provider} ${botClassification.label} verified against its official network \u2014 ${botClassification.reasons[1] || "ASN / organisation match"}` : botReason || botClassification.reasons[0] || (spoofedCrawler ? "Crawler user-agent claimed from a network that does not belong to the operator" : "WebDriver / CDP automation runtime detected"),
+    requestContext.strongCdpProof ? "CDP protocol attached; no docked DevTools UI" : "developer tools / inspector probe attached (no CDP protocol proof)"}${raw?.automationEnvironment && raw.automationEnvironment !== "none" ? ` (${raw.automationEnvironment})` : ""}` : "Unverified / passive session \u2014 canonical verdict_tier carries the corroboration state" : registryBotDetail ? registryBotDetail : aiAgentDetail ? aiAgentDetail : botSubtype === "ai_agent" ? `${botClassification.provider} ${botClassification.label} \u2014 ${botClassification.reasons[0] || KNOWN_AI_CRAWLER_REASON}` : botSubtype === "good_bot" ? `${botClassification.provider} ${botClassification.label} verified against its official network \u2014 ${botClassification.reasons[1] || "ASN / organisation match"}` : botReason || botClassification.reasons[0] || (spoofedCrawler ? "Crawler user-agent claimed from a network that does not belong to the operator" : "WebDriver / CDP automation runtime detected"),
     tileRuntimeOs
   );
   const botSignal = {
@@ -22142,8 +22540,14 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
     privacyHardened: Boolean(raw?.privacySettings || raw?.privacy_hardened || raw?.isTorBrowserClient)
   });
   const physicalGpuVerified = hasRealUnmaskedGpu && sharedGpuTruth.state === "hardware";
+  const vmIntegrity = resolveVmIntegrity({
+    gpuVendor: hardwareSignals.gpuVendor,
+    gpuRenderer: hardwareSignals.gpuRenderer,
+    cores: typeof rawGpuExtras.hardwareConcurrency === "number" ? rawGpuExtras.hardwareConcurrency : void 0,
+    memory: typeof rawGpuExtras.deviceMemory === "number" ? rawGpuExtras.deviceMemory : void 0
+  });
   let vmStatus = tamperedRequest || replayDetected ? "Tampered / Replayed" : emulatorDetected ? "Mobile Emulator" : vmLike ? "Virtual Machine / VM" : isTampered ? "Spoofed Environment" : softwareRenderedGpu ? "Software-Rendered Graphics (SwiftShader)" : physicalGpuVerified ? "Physical Hardware" : "GPU Masked / Unavailable";
-  const vmDetail = tamperedRequest || replayDetected ? requestIntegrityReason || "Sealed request envelope failed verification" : emulatorDetected ? emulatorReason || vmReason || "Mobile emulator / simulator runtime detected" : vmLike ? vmReasonVerdict : isTampered ? vmReason || tamperReasons[0] || "Operating-system / User-Agent tampering detected" : softwareRenderedGpu ? "Software-rendered graphics \u2014 virtualization likely, not proven; virtual machine not confirmed" : physicalGpuVerified ? "Unmasked physical GPU & consistent OS platform verified" : `GPU truth ${sharedGpuTruth.state}: ${sharedGpuTruth.reasons.join("; ")} \u2014 physical hardware not verified`;
+  const vmDetail = tamperedRequest || replayDetected ? requestIntegrityReason || "Sealed request envelope failed verification" : emulatorDetected ? emulatorReason || vmReason || "Mobile emulator / simulator runtime detected" : vmLike ? vmReasonVerdict : isTampered ? vmReason || tamperReasons[0] || "Operating-system / User-Agent tampering detected" : softwareRenderedGpu ? `Software-rendered graphics \u2014 virtualization likely, not proven; virtual machine not confirmed${vmIntegrity.virtualisation_assertion === "virtualisation_confirmed" ? "; virtualisation CONFIRMED by \u22652 independent signals (software rasteriser + environment coherence)" : ""}` : physicalGpuVerified ? "Unmasked physical GPU & consistent OS platform verified" : `GPU truth ${sharedGpuTruth.state}: ${sharedGpuTruth.reasons.join("; ")} \u2014 physical hardware not verified`;
   if (!isVm && vmStatus === "Virtual Machine / VM" || vmStatus === "Physical Hardware" && !physicalGpuVerified) {
     vmStatus = softwareRenderedGpu ? "Software-Rendered Graphics (SwiftShader)" : "GPU Masked / Unavailable";
   }
@@ -22250,6 +22654,10 @@ function sanitizeAndReinforceSecuritySignals(raw, browserDevice, hardwareSignals
   const proxyAssessment = detectProxyHeaders(requestContext.headers, location.publicIp);
   const proxyAsnMatch = String(location.asn || "").match(/\d+/);
   const proxyDetails = resolveProxyDetails({
+    // Compiled net-intel bitmask: a DC bit makes datacenter_result true (fixing the lab's
+    // residential-proxy-exit mislabel), TOR/BAD_IP feed blocklist/tor evidence. A CIDR bit
+    // can NEVER emit 'residential' — proxyTruth's own precedence enforces that.
+    networkFlags: requestContext.edgeNetworkFlags?.netFlags ?? null,
     datacenterResult: datacenterAsn,
     verifiedGoodBot: verifiedGoodCrawler || botSubtype === "good_bot",
     asnType: datacenterAsn ? "datacenter" : void 0,
@@ -22651,6 +23059,54 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
           recognitionSource = "Hardware Fingerprint (Cookie-less / Incognito)";
         } else {
           rejectedHardwareOnlyMatch = true;
+        }
+      }
+      if (!existingVisitor && hardwareId) {
+        try {
+          ensureIdentitySchema(db);
+          const incomingHw = String(hardwareId).trim().toLowerCase();
+          const backlinkProfile = {
+            hardwareFingerprint: hardwareId,
+            browser: { family: browserDevice.browser },
+            os: { family: browserDevice.os },
+            net: { ip: extractedIp, asn: location.asn }
+          };
+          const backlinkCandidates = findCandidates(db, blockKeysFor(backlinkProfile), 50);
+          for (const candidateId of backlinkCandidates) {
+            const stored = loadVisitorProfile(db, candidateId);
+            if (!stored) continue;
+            const storedProfileHw = stored.profile?.hardwareFingerprint;
+            const storedHw = typeof stored.hardware_fingerprint === "string" && stored.hardware_fingerprint.trim().toLowerCase() || typeof storedProfileHw === "string" && storedProfileHw.trim().toLowerCase() || "";
+            if (!storedHw || storedHw !== incomingHw) continue;
+            const backlinkSoftwareRenderer = /swiftshader|llvmpipe|softpipe|software|masked|unavailable/i.test(
+              String(hardwareSignals.gpuRenderer || "") + " " + String(hardwareSignals.gpuVendor || "")
+            );
+            const backlinkHomogeneousContainer = backlinkSoftwareRenderer && (classification.isDatacenterOrHosting || Boolean(rawSecuritySignals?.isHeadless));
+            if (backlinkHomogeneousContainer || !hardwareOnlyMatchCorroborated(
+              db,
+              candidateId,
+              browserFamilyKey(browserDevice.browser),
+              osFamilyKey(browserDevice.os),
+              location.asn
+            )) {
+              continue;
+            }
+            const linkedRow = db.prepare("SELECT * FROM visitors WHERE visitor_id = ?").get(candidateId);
+            if (!linkedRow) continue;
+            existingVisitor = linkedRow;
+            existingHwidVisitor = true;
+            recognitionSource = "Hardware Identity Index (Re-link)";
+            upsertVisitorLink(
+              db,
+              candidateId,
+              incomingHw,
+              "hardware_index_backlink",
+              100,
+              (/* @__PURE__ */ new Date()).toISOString()
+            );
+            break;
+          }
+        } catch {
         }
       }
     }
@@ -23338,6 +23794,11 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         replayDetected: envelopeVerdict.replayDetected,
         requestIntegrityReason: envelopeVerdict.requestIntegrityReason,
         requestNonce: envelopeVerdict.requestNonce,
+        // Compiled net-intel flags sealed by the Worker edge (x-intel-edge-geo).
+        edgeNetworkFlags: {
+          netFlags: edgeGeo.netFlags,
+          netFlagsSources: edgeGeo.netFlagsSources
+        },
         // Real edge RTT feeds only the labelled RTT-based light-distance estimate in vpn_methods.
         clientTcpRttMs: edgeTransportForTrust.clientTcpRtt,
         torExitNode,
@@ -23601,7 +24062,13 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       userAgent: fullRequestUserAgent,
       webBotAuth: effectiveWba,
       ipInKnownBotCidr: Boolean(aiAgent?.verified),
-      uaLooksLikeBot: Boolean(aiAgent?.detected || registryAgent),
+      // A command-line automation tool persona (curl/wget/python-requests/...) announced by
+      // a DOM-bearing client is a UA that "looks like a bot" even though it impersonates no
+      // crawler: the shared normalizer flags it and the client probe emits the hard
+      // 'ua.automation-signature' reason, so this input keeps rule 7 honest for it.
+      uaLooksLikeBot: Boolean(
+        aiAgent?.detected || registryAgent || uaIdentity?.automation_signature === true
+      ),
       category: registryAgent?.category,
       directory: aiAgent ? {
         detected: aiAgent.detected,
@@ -23965,10 +24432,14 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         distinctSeeds
       );
       if (existingVisitor || verifiedVid) {
+        const navigatorTamperingForMatch = Boolean(
+          reconciledTampering.detected || securitySignals.tamperedRequest || botVerdict === "bad" && botInfo?.identity === "spoofed"
+        );
         resolvedIdentity = await resolveVisitor(db, {
           profile: identityProfile,
           storageVisitorId: verifiedVid ?? null,
-          isMobileIos
+          isMobileIos,
+          navigatorTampering: navigatorTamperingForMatch
         });
       }
     } catch {
@@ -24369,6 +24840,12 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     const publishedGpuAnswerUnreliable = typeof rawExtras.gpu_answer_unreliable === "boolean" ? rawExtras.gpu_answer_unreliable : Boolean(
       tamperingAssessment?.details?.gpu_answer_unreliable
     );
+    const publishedVmAssertion = resolveVmIntegrity({
+      gpuVendor: hardwareSignals.gpuVendor,
+      gpuRenderer: hardwareSignals.gpuRenderer,
+      cores: typeof rawExtras.hardwareConcurrency === "number" ? rawExtras.hardwareConcurrency : void 0,
+      memory: typeof rawExtras.deviceMemory === "number" ? rawExtras.deviceMemory : void 0
+    }).virtualisation_assertion;
     const publishedAudioStabilityClass = hardwareSignals.audioStabilityClass ?? void 0;
     const publishedConfidenceStabilityKey = typeof identifyExtras.confidence_stability_key === "string" ? identifyExtras.confidence_stability_key : stabilizedConfidence.stabilityKey;
     const mediaPreferencesMirror = identifyExtras.media_preferences && typeof identifyExtras.media_preferences === "object" ? identifyExtras.media_preferences : rawExtras.media_preferences && typeof rawExtras.media_preferences === "object" ? rawExtras.media_preferences : void 0;
@@ -24470,6 +24947,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
          Informational only: never scored, never an identity seed, never a verdict input. */
       gpu_truth_state: publishedGpuTruthState,
       gpu_answer_unreliable: publishedGpuAnswerUnreliable,
+      // Machine-readable VM assertion from resolveVmIntegrity (>=2-independent-signal rule).
+      virtualisation_assertion: publishedVmAssertion,
       // P0-3 — verbatim server-computed observation (never re-derived or fabricated).
       gpuObservation: publishedGpuObservation,
       headless_mode: publishedHeadlessMode,
@@ -24666,6 +25145,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       // top-level mirrors keep existing clients working without any parallel scoring math.
       gpu_truth_state: publishedGpuTruthState,
       gpu_answer_unreliable: publishedGpuAnswerUnreliable,
+      // Machine-readable VM assertion from resolveVmIntegrity (>=2-independent-signal rule).
+      virtualisation_assertion: publishedVmAssertion,
       // P0-3 — verbatim server-computed observation (never re-derived or fabricated).
       gpuObservation: publishedGpuObservation,
       headless_mode: publishedHeadlessMode,

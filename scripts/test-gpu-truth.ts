@@ -460,6 +460,134 @@ function run(): void {
     assert.equal(new Set(verdict.reasons).size, verdict.reasons.length);
     assert.deepEqual(verdict.reasons, resolveGpuTruthState(input).reasons);
   });
+
+  section('H. S14/S00 — claimed hardware vs software evidence / platform persona');
+
+  check('H1', 'unmasked Intel UHD claim over SwiftShader on a masked surface => spoofed_suspect', () => {
+    const verdict = resolveGpuTruthState({
+      renderer: 'Google SwiftShader',
+      vendor: 'Google Inc. (Google)',
+      unmaskedVendor: 'Intel Inc.',
+      unmaskedRenderer: 'Intel(R) UHD Graphics 630',
+      debugExtensionAvailable: true,
+    });
+    assert.equal(verdict.state, 'spoofed_suspect');
+    assert.equal(verdict.answerUnreliable, true);
+    assert.ok(hasReason(verdict, 'claimed-vs-observed'), verdict.reasons.join(' | '));
+    assert.ok(hasReason(verdict, 'claimed-hardware-contradicted-by-software-renderer-evidence'));
+    assert.ok(verdict.reasons.some((r) => r.includes('Intel(R) UHD Graphics 630')));
+    assert.ok(verdict.reasons.some((r) => r.includes('SwiftShader')), verdict.reasons.join(' | '));
+  });
+
+  check('H2', 'unmasked NVIDIA claim + the collector SwiftShader caveat => spoofed_suspect', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'NVIDIA Corporation',
+      unmaskedRenderer: 'NVIDIA GeForce RTX 3080',
+      debugExtensionAvailable: true,
+      softwareRendererCaveat: true,
+    });
+    assert.equal(verdict.state, 'spoofed_suspect');
+    assert.equal(verdict.answerUnreliable, true);
+    assert.ok(hasReason(verdict, 'claimed-vs-observed'), verdict.reasons.join(' | '));
+    assert.ok(verdict.reasons.some((r) => r.includes('caveat')), verdict.reasons.join(' | '));
+  });
+
+  check('H3', 'a caveat string naming the software backend is accepted as evidence', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+      softwareRendererCaveat: 'headless.swiftshader.caveat',
+    });
+    assert.equal(verdict.state, 'spoofed_suspect');
+    assert.ok(hasReason(verdict, 'claimed-vs-observed'), verdict.reasons.join(' | '));
+  });
+
+  check('H4', 'Apple M-series claim + Windows platform persona => spoofed_suspect', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+      claimedPlatformOs: 'Windows',
+    });
+    assert.equal(verdict.state, 'spoofed_suspect');
+    assert.equal(verdict.answerUnreliable, true);
+    assert.ok(hasReason(verdict, 'claimed-vs-observed'), verdict.reasons.join(' | '));
+    assert.ok(hasReason(verdict, 'claimed-apple-silicon-contradicts-platform-persona'));
+    assert.ok(verdict.reasons.some((r) => r.includes('windows')), verdict.reasons.join(' | '));
+  });
+
+  check('H5', 'Apple M-series claim + macOS persona stays hardware', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+      claimedPlatformOs: 'macOS',
+    });
+    assert.equal(verdict.state, 'hardware');
+    assert.equal(verdict.answerUnreliable, false);
+  });
+
+  check('H6', 'Apple M-series claim with NO platform evidence abstains (hardware)', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+    });
+    assert.equal(verdict.state, 'hardware');
+  });
+
+  check('H7', 'unrecognised platform persona abstains in the OS-persona check', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+      claimedPlatformOs: 'Plan9',
+    });
+    assert.equal(verdict.state, 'hardware');
+  });
+
+  check('H8', 'a software caveat without a hardware claim keeps the software ladder', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Google Inc. (Google)',
+      unmaskedRenderer: 'Google SwiftShader',
+      debugExtensionAvailable: true,
+      softwareRendererCaveat: true,
+    });
+    assert.equal(verdict.state, 'software_renderer');
+    assert.equal(verdict.answerUnreliable, false);
+  });
+
+  check('H9', 'the claimedOs alias feeds the platform-persona check', () => {
+    const verdict = resolveGpuTruthState({
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+      claimedOs: 'Windows NT 10.0',
+    } as GpuTruthInput);
+    assert.equal(verdict.state, 'spoofed_suspect');
+    assert.ok(hasReason(verdict, 'claimed-vs-observed'), verdict.reasons.join(' | '));
+  });
+
+  check('H10', 'hostile caveat / persona getters never escape the resolver', () => {
+    const hostile = {
+      get softwareRendererCaveat(): boolean {
+        throw new Error('hostile caveat');
+      },
+      get claimedPlatformOs(): string {
+        throw new Error('hostile persona');
+      },
+      unmaskedVendor: 'Apple Inc.',
+      unmaskedRenderer: 'Apple M2 Pro',
+      debugExtensionAvailable: true,
+    } as unknown as GpuTruthInput;
+    let verdict: GpuTruthStateResult | undefined;
+    assert.doesNotThrow(() => {
+      verdict = resolveGpuTruthState(hostile);
+    });
+    assert.ok(verdict);
+    assert.equal(verdict?.state, 'hardware');
+  });
 }
 
 /* -------------------------------------------------------------------------- */

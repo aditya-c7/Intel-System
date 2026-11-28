@@ -324,6 +324,136 @@ function run(): void {
     assert.equal(result.tampering_details.anti_detect_browser, clean.tampering_details.anti_detect_browser);
     assert.equal(result.tampering_details.devtools_device_emulation, clean.tampering_details.devtools_device_emulation);
   });
+
+  section('E. S08 — non-native locale getters are tampering lies');
+
+  /** A navigator whose `languages` / `language` are faked through a NON-NATIVE JS getter. */
+  function installLocaleSpoofNavigator(): void {
+    const navigatorSpoof = {
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36',
+      platform: 'Win32',
+      maxTouchPoints: 0,
+      webdriver: false,
+    };
+    Object.defineProperty(navigatorSpoof, 'languages', {
+      get: function fakedLanguages() {
+        return ['en-US', 'de-DE'];
+      },
+      configurable: true,
+    });
+    Object.defineProperty(navigatorSpoof, 'language', {
+      get: function fakedLanguage() {
+        return 'de-DE';
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, 'navigator', { value: navigatorSpoof, configurable: true });
+  }
+
+  check('E1', 'a non-native navigator.languages getter is a scored tampering lie', () => {
+    installLocaleSpoofNavigator();
+    try {
+      const result = detectBrowserTampering({});
+      assert.equal(result.tampering, true, JSON.stringify(result.tampering_details.reasons));
+      assert.equal(result.tampering_details.anti_detect_browser, false);
+      const lieReasons = result.tampering_details.reasons.filter((r) => r.includes('navigator.languages'));
+      assert.ok(lieReasons.length > 0, JSON.stringify(result.tampering_details.reasons));
+      const reason = lieReasons.join(' | ');
+      assert.ok(reason.includes('expected'), reason);
+      assert.ok(reason.includes('observed'), reason);
+      assert.ok(reason.includes('method:'), reason);
+      assert.ok(reason.includes('[native code]'), reason);
+    } finally {
+      installGlobals();
+    }
+  });
+
+  check('E2', 'each locale lie is published with the observed/expected/method entry shape', () => {
+    installLocaleSpoofNavigator();
+    try {
+      const result = detectBrowserTampering({});
+      const lies = result.tampering_details.getter_lies ?? [];
+      const surfaces = lies.map((lie) => lie.surface);
+      assert.ok(surfaces.includes('navigator.languages'), JSON.stringify(lies));
+      assert.ok(surfaces.includes('navigator.language'), JSON.stringify(lies));
+      for (const lie of lies) {
+        assert.equal(typeof lie.observed, 'string');
+        assert.equal(typeof lie.expected, 'string');
+        assert.equal(typeof lie.method, 'string');
+        assert.ok(lie.observed.length > 0);
+        assert.ok(lie.expected.includes('[native code]'));
+        assert.ok(lie.method.includes('Object.getOwnPropertyDescriptor'));
+        assert.ok(lie.surface.startsWith('navigator.'));
+      }
+    } finally {
+      installGlobals();
+    }
+  });
+
+  check('E3', 'a replaced Intl.DateTimeFormat.prototype.resolvedOptions is a lie', () => {
+    const original = Intl.DateTimeFormat.prototype.resolvedOptions;
+    Object.defineProperty(Intl.DateTimeFormat.prototype, 'resolvedOptions', {
+      value: function fakedResolvedOptions(this: Intl.DateTimeFormat) {
+        return original.call(this);
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const result = detectBrowserTampering({});
+      const lies = result.tampering_details.getter_lies ?? [];
+      assert.ok(
+        lies.some((lie) => lie.surface === 'Intl.DateTimeFormat.prototype.resolvedOptions'),
+        JSON.stringify(lies)
+      );
+      assert.equal(result.tampering, true);
+    } finally {
+      Object.defineProperty(Intl.DateTimeFormat.prototype, 'resolvedOptions', {
+        value: original,
+        configurable: true,
+        writable: true,
+      });
+      installGlobals();
+    }
+  });
+
+  check('E4', 'privacy hardening gates the locale-lie rule exactly like rule 6b', () => {
+    installLocaleSpoofNavigator();
+    try {
+      const result = detectBrowserTampering({ privacyHardened: true });
+      const reasons = result.tampering_details.reasons.join(' | ');
+      assert.equal(reasons.includes('navigator.languages getter decorated'), false, reasons);
+      assert.equal(reasons.includes('navigator.language getter decorated'), false, reasons);
+      assert.deepEqual(result.tampering_details.getter_lies, []);
+      assert.equal(result.tampering, false);
+    } finally {
+      installGlobals();
+    }
+  });
+
+  check('E5', 'a clean native-shaped navigator produces no getter lies', () => {
+    installGlobals();
+    const result = baseline();
+    assert.deepEqual(result.tampering_details.getter_lies, []);
+    const reasons = result.tampering_details.reasons.join(' | ');
+    assert.equal(reasons.includes('getter decorated: expected'), false, reasons);
+    assert.equal(result.tampering, false);
+    assert.equal(result.tampering_rule_score, 0.0024);
+  });
+
+  check('E6', 'the locale lie cannot set anti_detect_browser or the shadow flag alone', () => {
+    installLocaleSpoofNavigator();
+    try {
+      const result = detectBrowserTampering({});
+      assert.equal(result.tampering_details.anti_detect_browser, false);
+      assert.equal(result.tampering_lies.anti_detect_browser, false);
+      // Scored tampering evidence: 45 points from rule 6c push the canonical verdict on.
+      assert.ok(result.tampering_details.anomaly_score >= 0.45, String(result.tampering_details.anomaly_score));
+    } finally {
+      installGlobals();
+    }
+  });
 }
 
 /* -------------------------------------------------------------------------- */

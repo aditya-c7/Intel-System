@@ -2741,38 +2741,32 @@ export async function collectHardwareSignals(
   });
   const architecture = truth.architecture;
 
-  // Hardware-id seed — anchored ONLY on non-volatile structural entropy:
+  // Hardware-id seed — RE-BASIS v2 (S15/S04/S05), anchored ONLY on non-volatile structural
+  // entropy that phone-emulation spoofed getters cannot move:
   //  - coarse GPU capability class (texture size / shader precision / extension count),
   //    NOT the spoofable vendor/renderer strings
-  //  - CPU cores, bucketed device memory, colour depth/gamut
+  //  - colour depth / gamut / HDR (display capability, not window geometry)
   //  - 8x8 quantized canvas digest (farbling-tolerant), isolated font metrics and a fixed
   //    transcendental math anchor
-  // Deliberately EXCLUDED: raw canvas SHA-256, ANY audio-derived value (float, hash or
-  // stability class — a per-render noise flip must never rotate the hardware id), raw GPU
-  // strings, the resolved architecture (a UA-CH/platform claim), screen size, DPR, UA and touch.
+  // REMOVED in the v2 re-basis (one-time hardware_id rotation is approved and intended):
+  //  navigator.hardwareConcurrency (cpuCores) and the deviceMemory bucket — trivially
+  //  spoofable navigator getters that polluted the hash under emulation. The un-farbled
+  //  audio anchor, WebGL shaderPrecisionProfile + invariant limits and math/engine-bound
+  //  signals stay anchored in their own digest families, not here.
+  // Still EXCLUDED: raw canvas SHA-256, ANY audio-derived value (float, hash or stability
+  // class — a per-render noise flip must never rotate the hardware id), raw GPU strings,
+  // the resolved architecture (a UA-CH/platform claim), screen size, DPR, UA and touch.
+  // An unseen post-rotation hardware hash resolves as an honest cold start downstream.
   const { fontMetric, mathAnchor } = stableStructuralAnchors();
   // Coarse digest is ALWAYS preferred over the exact canvas SHA-256 for the seed/matching;
   // this is the farbling-tolerant anchor used when canvasNoise/audioNoise flags are set.
   const coarseCanvas = canvas.coarseHash ?? 'na';
   const audioClass = audioStabilityClass(audio); // telemetry only — never a seed input
-  const memoryBucket =
-    deviceMemoryGb === null
-      ? 'na'
-      : deviceMemoryGb >= 8
-      ? '8+'
-      : deviceMemoryGb >= 4
-      ? '4'
-      : deviceMemoryGb >= 2
-      ? '2'
-      : deviceMemoryGb >= 1
-      ? '1'
-      : 'lt1';
   const fingerprintSeed = [
     gpuClass,
     String(colorDepth),
-    String(cpuCores ?? 'na'),
-    memoryBucket,
     colorGamut,
+    hdrSupported ? 'hdr' : 'sdr',
     coarseCanvas,
     fontMetric,
     mathAnchor,
@@ -2795,6 +2789,19 @@ export async function collectHardwareSignals(
     typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
       ? navigator.userAgent
       : '';
+  // Platform persona for the GPU-truth claimed-vs-observed contradiction rules (a renderer
+  // family that cannot exist on the claimed OS is a spoofed_suspect, never taken as fact).
+  const gpuPlatformPersona = /Windows/i.test(uaForGpuTruth)
+    ? 'windows'
+    : /iPhone|iPad/i.test(uaForGpuTruth)
+    ? 'ios'
+    : /Macintosh|Mac OS X/i.test(uaForGpuTruth)
+    ? 'macos'
+    : /Android/i.test(uaForGpuTruth)
+    ? 'android'
+    : /Linux|X11/i.test(uaForGpuTruth)
+    ? 'linux'
+    : '';
   const gpuTruthEvaluated = resolveGpuTruthState({
     vendor: maskedVendor,
     renderer: maskedRenderer,
@@ -2802,6 +2809,7 @@ export async function collectHardwareSignals(
     unmaskedRenderer,
     debugExtensionAvailable,
     shaderPrecisionProfile,
+    claimedPlatformOs: gpuPlatformPersona || undefined,
     privacyHardened: isPrivacyHardenedRuntime(uaForGpuTruth, false),
   });
   const gpuTruth = applyGpuSurfaceHonestyGuard(gpuTruthEvaluated, surfaceAudit);
@@ -3185,6 +3193,16 @@ export interface IncognitoDetectionResult {
   headroomGiB: number | null;
   idbDurabilityRatio: number | null;
   opfsFlushMs: number | null;
+  /**
+   * Incognito-determinism v2 provenance: which second requirement stood behind a private
+   * verdict. 'opfs_error_path' = deterministic OPFS / auxiliary denial or an OPFS-corroborated
+   * IDB ratio (independent physics a normal profile cannot produce). 'persisted_grant_absence'
+   * = the weaker vector (a normal profile usually also has no grant), which the first-party
+   * persistent-marker veto always outranks. null on normal / inconclusive verdicts.
+   */
+  idbCorroboratedBy?: 'opfs_error_path' | 'persisted_grant_absence' | null;
+  /** True only when `storage.persisted()` was actually measured and returned false. */
+  persistedGrantAbsent?: boolean | null;
   /** Weak Chromium-only off-the-record context hints; telemetry, never a verdict input. */
   storagePrivateHints?: boolean;
   /** Optional, flag-gated diagnostic mirror. No decision path ever reads this. */
@@ -5878,11 +5896,12 @@ function resolveBrowserName(
  * that must invalidate verdicts cached by an earlier version of the app. All loads of
  * the same tab in the same app version read this cache FIRST and return it verbatim.
  */
-// v6: verdicts cached by v5 could be pinned as a high-confidence "normal" by the
-// first-party cookie marker veto. A cleared cookie inside a genuine incognito
-// window then re-read that stale lock instead of the fresh storage physics.
-const INCOGNITO_SESSION_LOCK_KEY = 'intel_fp_incognito_lock_v6';
-const INCOGNITO_LOCK_VERSION = 6;
+// v7: incognito-determinism re-basis. Verdicts cached by v6 could pin a false high-confidence
+// "incognito" derived from an uncorroborated RAM-band ratio on a normal saved profile; the new
+// rules require a second corroborating requirement before 'detected' and always let the
+// first-party persistent-marker veto outrank the persisted-grant-absence vector.
+const INCOGNITO_SESSION_LOCK_KEY = 'intel_fp_incognito_lock_v7';
+const INCOGNITO_LOCK_VERSION = 7;
 
 /**
  * Reads the authoritative per-tab verdict.
@@ -6005,30 +6024,36 @@ function hasFirstPartyPersistentMarker(): boolean {
 /**
  * Apply the (physics-gated) durable-marker veto to a freshly computed verdict. The marker
  * alone can never decide incognito: it is consulted only for a verdict that is already
- * private, and the strong-RAM exception in `shouldApplyMarkerVeto` plus the decisive-physics
- * guard below keep a genuine incognito window private even when it inherited a marker from
- * an earlier page of the same private session. A cleared cookie is not an input here.
+ * private. Incognito-determinism v2: the marker veto is fully in force against the weaker
+ * `persisted_grant_absence` corroboration vector — a normal saved profile (which always
+ * carries the marker) must never read incognito. Only the OPFS/error-path corroboration
+ * (independent storage physics) survives it, keeping a genuine incognito window private even
+ * when it inherited a marker from an earlier page of the same private session. A cleared
+ * cookie is not an input here.
  */
 function applyPersistentMarkerVeto(result: IncognitoDetectionResult): IncognitoDetectionResult {
   if (!result.isPrivate || !hasFirstPartyPersistentMarker()) return result;
-  // A private window keeps first-party storage for the whole private session, so later pages
-  // carry the marker written by the first page. Do not let that erase a decisive RAM-backed
-  // IDB verdict; the veto remains fully in force for every weaker signal.
-  if (
-    shouldApplyMarkerVeto(
-      true,
-      resolveIdbDurabilityTruth({
-        ratio: result.idbDurabilityRatio,
-        highVariance: result.idbHighVariance,
-      }),
-      result.idbDurabilityRatio
-    ) === false
-  ) {
+  // Reconstruct the IDB rule with the SAME corroboration inputs the fresh probe used, so the
+  // veto decision can never be stronger than the evidence that produced the verdict.
+  const reconstructed = resolveIdbDurabilityTruth({
+    ratio: result.idbDurabilityRatio,
+    highVariance: result.idbHighVariance,
+    opfsCorroboration: result.idbCorroboratedBy === 'opfs_error_path',
+    persistedGrantAbsent: result.persistedGrantAbsent === true,
+  });
+  if (shouldApplyMarkerVeto(true, reconstructed, result.idbDurabilityRatio) === false) {
     return result;
   }
-  // Fresh, decisive storage physics outranks any recoverable identity token. This is the
-  // case a cookie-cleared incognito session used to lose after a stale cached "normal" lock.
-  if (result.confidence === 'high' && result.method === METHOD_PRIVATE_STORAGE) {
+  // Fresh, decisive storage physics outranks any recoverable identity token — but only on the
+  // OPFS/error path. A private verdict resting solely on the grant-absence-corroborated RAM
+  // band is exactly the vector a normal saved profile misfires through, so it never survives
+  // the marker. This is the case a cookie-cleared incognito session used to lose after a
+  // stale cached "normal" lock.
+  if (
+    result.confidence === 'high' &&
+    result.method === METHOD_PRIVATE_STORAGE &&
+    result.idbCorroboratedBy === 'opfs_error_path'
+  ) {
     return result;
   }
   return {
@@ -6148,7 +6173,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
           highVariance: locked.idbHighVariance,
           persistedGrant: lockGrant,
           isolatedContext: lockIsolated,
-          opfsCorroboration: false,
+          opfsCorroboration: locked.idbCorroboratedBy === 'opfs_error_path',
+          persistedGrantAbsent: locked.persistedGrantAbsent === true,
         }).rule
       );
       // Read-only evidence from the cached verdict + fresh engine oracle. No probe is re-run.
@@ -6285,6 +6311,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
             headroomGiB,
             idbDurabilityRatio: null,
             opfsFlushMs: null,
+            // Deterministic OPFS rejection — the OPFS/error-path corroboration tier.
+            idbCorroboratedBy: 'opfs_error_path',
           };
         }
 
@@ -6306,6 +6334,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
           headroomGiB,
           idbDurabilityRatio: null,
           opfsFlushMs: null,
+          // A private IndexedDB open refusal is a deterministic error-path denial.
+          ...(idbPrivate === true ? { idbCorroboratedBy: 'opfs_error_path' as const } : {}),
         };
       }
 
@@ -6337,6 +6367,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
             headroomGiB,
             idbDurabilityRatio: null,
             opfsFlushMs: null,
+            // Deterministic OPFS rejection — the OPFS/error-path corroboration tier.
+            idbCorroboratedBy: 'opfs_error_path',
           };
         }
 
@@ -6357,6 +6389,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
           headroomGiB,
           idbDurabilityRatio: null,
           opfsFlushMs: null,
+          // A private Blob rejection is a deterministic error-path denial.
+          ...(blobPrivate === true ? { idbCorroboratedBy: 'opfs_error_path' as const } : {}),
         };
       }
 
@@ -6427,16 +6461,18 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
       const opfsCorroboration =
         opfsDirClass.restricted || opfsIndicatesIncognito || auxiliary.restricted;
 
-      // Evidence-based IDB resolver. Modern Chromium no longer rejects OPFS in incognito, so
-      // requiring OPFS corroboration suppressed even a clean 0.531 RAM-backed ratio. A strong
-      // strict/relaxed ratio (<1.40) is now self-sufficient, while the original deadband and
-      // all hard vetoes remain. This is the single decision path for the IDB vector.
+      // Evidence-based IDB resolver. Incognito-determinism v2: a strong strict/relaxed ratio
+      // (<1.40) is never self-sufficient — it needs the OPFS/error path OR a measured
+      // persistent-grant absence as a second requirement, so a normal saved profile cannot
+      // misfire into a false incognito. The original deadband and all hard vetoes remain.
+      // This is the single decision path for the IDB vector.
       const idbTruth = resolveIdbDurabilityTruth({
         ratio: idbRatio,
         highVariance: idbHighVariance,
         persistedGrant: persistentGrant,
         isolatedContext,
         opfsCorroboration,
+        persistedGrantAbsent: persistentGrant === false,
       });
       noteDiag('idbTruthRule', idbTruth.rule);
 
@@ -6449,6 +6485,16 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
           (opfsCorroboration && idbPrivateEvidence));
 
       if (incognitoDetected) {
+        // Provenance for the first-party marker veto: a deterministic OPFS-family denial or
+        // an OPFS-corroborated IDB ratio is 'opfs_error_path' physics; a private verdict that
+        // rests solely on the grant-absence-corroborated RAM band is the weaker vector and
+        // never survives the marker veto.
+        const idbCorroboratedBy: 'opfs_error_path' | 'persisted_grant_absence' | null =
+          opfsDecisive || auxiliary.literal || idbTruth.corroboratedBy === 'opfs_error_path'
+            ? 'opfs_error_path'
+            : idbTruth.incognito
+            ? idbTruth.corroboratedBy
+            : null;
         return {
           isPrivate: true,
           browserName,
@@ -6459,6 +6505,8 @@ export async function detectIncognitoMode(): Promise<IncognitoDetectionResult> {
           idbHighVariance,
           idbDurabilityRatio: idbRatio,
           opfsFlushMs,
+          idbCorroboratedBy,
+          persistedGrantAbsent: persistentGrant === false,
           storagePrivateHints,
         };
       }
@@ -7093,6 +7141,19 @@ export async function evaluateSecuritySignals(
         unmaskedVendor: hardwareSignals.unmaskedVendor ?? null,
         unmaskedRenderer: hardwareSignals.unmaskedRenderer ?? null,
         debugExtensionAvailable: hardwareSignals.debugExtensionAvailable ?? false,
+        // Same platform persona as the primary path — the claimed-vs-observed GPU
+        // contradiction rules need the OS persona even on this legacy fallback.
+        claimedPlatformOs: /Windows/i.test(uaSnapshot)
+          ? 'windows'
+          : /iPhone|iPad/i.test(uaSnapshot)
+          ? 'ios'
+          : /Macintosh|Mac OS X/i.test(uaSnapshot)
+          ? 'macos'
+          : /Android/i.test(uaSnapshot)
+          ? 'android'
+          : /Linux|X11/i.test(uaSnapshot)
+          ? 'linux'
+          : undefined,
       });
       return hardwareSignals.gpuSurfaceAudit
         ? applyGpuSurfaceHonestyGuard(evaluated, hardwareSignals.gpuSurfaceAudit)

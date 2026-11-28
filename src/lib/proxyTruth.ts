@@ -9,14 +9,20 @@
  * Design invariants (all enforced by code, not just documentation):
  *
  *  - `proxy_type: 'data_center'` is emitted **ONLY** when `datacenterResult === true`
- *    AND `verifiedGoodBot !== true`. A verified good bot (a known-benign crawler/bot) is
+ *    OR the build-time CIDR DATACENTER bit (networkFlags) is set — and in both cases only
+ *    when `verifiedGoodBot !== true`. A verified good bot (a known-benign crawler/bot) is
  *    an explicit exemption and must never be relabelled as a data-center proxy. A bare
  *    `asnType: 'datacenter'`/`'cloud'` value is NOT sufficient on its own — it is used for
- *    the human-readable `reason` only, never as the flag itself.
+ *    the human-readable `reason` only, never as the flag itself. The CIDR DATACENTER bit
+ *    (like `datacenterResult`) labels 'data_center' and NEVER 'residential'.
  *  - `proxy_type: 'residential'` is emitted **ONLY** with an explicit residential signal:
  *    `knownProxyPrefix === true` or an ASN type that literally denotes residential
- *    service. A plain ISP/mobile/hosting ASN, or a lone `vpn === true`, never upgrades to
- *    a residential claim.
+ *    service. A plain ISP/mobile/hosting ASN, a lone `vpn === true`, or any CIDR flag
+ *    (VPN / TOR / DATACENTER / BAD_IP) never upgrades to a residential claim.
+ *  - The CIDR TOR bit is honest tor-exit evidence: `proxy: true` + `tor_exit: true` with
+ *    proxy_type null (Tor is neither 'data_center' nor 'residential') and high confidence.
+ *  - The CIDR BAD_IP bit is blocklist evidence only: `blocklisted: true` + audit reason,
+ *    never a proxy claim on its own.
  *  - `proxy: false` is returned whenever there is no positive evidence; absence of a
  *    signal is never treated as proof of a proxy, and a `null` signal is treated exactly
  *    like an absent one.
@@ -69,6 +75,18 @@ export interface ProxyDetailsInput {
    * residential-capable proxy signal and also raises evidence confidence to `'high'`.
    */
   knownProxyPrefix?: boolean | null;
+
+  /**
+   * Additive (netIntelTable promotion): build-time CIDR flag bits for the connecting IP,
+   * sealed by the Worker as `netFlags` in x-intel-edge-geo (see src/lib/netIntelTable.ts;
+   * bit constants NET_FLAG_* in networkTruth.ts). The DATACENTER bit behaves like
+   * `datacenterResult: true` (still suppressed by the verified good-bot exemption and
+   * still labelled 'data_center', never 'residential'); the TOR bit yields explicit
+   * tor-exit evidence; the VPN bit behaves like `vpn: true`; the BAD_IP bit is blocklist
+   * evidence only. Null / absent / malformed means "no network evidence" — it is NEVER a
+   * "verified clean" claim.
+   */
+  networkFlags?: number | null;
 }
 
 /** A conservative, auditable proxy verdict produced solely from supplied signals. */
@@ -77,15 +95,18 @@ export interface ProxyDetails {
   proxy: boolean;
   /**
    * The only two labels this resolver is permitted to emit. `'data_center'` requires
-   * `datacenterResult === true && verifiedGoodBot !== true`; `'residential'` requires an
-   * explicit residential signal. `null` means "proxy evidence exists but its type cannot
-   * be honestly classified" (e.g. a lone VPN signal), or "no proxy" (see `proxy`).
+   * `datacenterResult === true` or the CIDR DATACENTER bit (with
+   * `verifiedGoodBot !== true`); `'residential'` requires an explicit residential signal.
+   * `null` means "proxy evidence exists but its type cannot be honestly classified"
+   * (e.g. a lone VPN signal or a Tor exit), or "no proxy" (see `proxy`).
    */
   proxy_type: 'data_center' | 'residential' | null;
   /**
    * Categorical strength of the supplied evidence, NOT a probability/ML score:
-   *  - `'high'`   — direct signal (datacenter result, or a known proxy prefix);
-   *  - `'medium'` — indirect/rated signal (VPN, or a residential ASN label);
+   *  - `'high'`   — direct signal (datacenter result or CIDR DATACENTER bit, a known
+   *                 proxy prefix, or a CIDR TOR hit);
+   *  - `'medium'` — indirect/rated signal (VPN param or CIDR VPN bit, or a residential
+   *                 ASN label);
    *  - `'low'`    — no positive evidence (the returned `proxy: false` is a weak
    *                 assertion, not a confident "no proxy" claim).
    */
@@ -96,6 +117,15 @@ export interface ProxyDetails {
    * inputs always produce an identical string.
    */
   reason: string;
+  /** Additive: CIDR Tor exit-list evidence. Never set by any other signal. */
+  tor_exit: boolean;
+  /**
+   * Additive: CIDR abuse-feed blocklist evidence (ipsum level 3). Evidence only — a
+   * blocklisted IP alone never claims `proxy: true` and never claims a proxy type.
+   */
+  blocklisted: boolean;
+  /** Additive: usable CIDR flag bits echo (0 when absent/malformed). */
+  network_flags: number;
 }
 
 /** Result of normalizing a legacy/`existing` proxy view for parity comparison. */
@@ -108,6 +138,15 @@ interface ExistingProxyView {
    */
   proxyType: ProxyDetails['proxy_type'] | undefined;
 }
+
+import {
+  usableNetFlags,
+  NET_FLAG_BAD_IP,
+  NET_FLAG_DATACENTER,
+  NET_FLAG_PROXY,
+  NET_FLAG_TOR,
+  NET_FLAG_VPN,
+} from './networkTruth';
 
 /** ASN-type labels that count as an *explicit* residential service signal. */
 const RESIDENTIAL_ASN_TOKENS: readonly string[] = [
@@ -171,17 +210,25 @@ function usableAsn(value: unknown): number | null {
  * nothing; malformed or hostile inputs degrade to "no evidence" instead of throwing.
  *
  * Resolution order (first match wins for `proxy_type`):
- *  1. `dataCenterEvidence` = `datacenterResult === true && verifiedGoodBot !== true`
- *     → `proxy_type: 'data_center'`, `'high'` confidence.
+ *  1. `dataCenterEvidence` = (`datacenterResult === true` OR the CIDR DATACENTER bit)
+ *     AND `verifiedGoodBot !== true` → `proxy_type: 'data_center'`, `'high'` confidence.
  *  2. `residentialEvidence` = `knownProxyPrefix === true` or an explicit residential
  *     ASN label → `proxy_type: 'residential'`, `'high'` if known-prefix else `'medium'`.
- *  3. `vpn === true` (and none of the above) → `proxy: true` with an unknown `proxy_type`
- *     and `'medium'` confidence.
- *  4. Otherwise → `proxy: false`, `proxy_type: null`, `'low'` confidence.
+ *  3. `torEvidence` = CIDR TOR bit (and none of the above) → `proxy: true`,
+ *     `tor_exit: true`, an unknown `proxy_type` and `'high'` confidence.
+ *  4. `vpnEvidence` = `vpn === true` OR the CIDR VPN bit (and none of the above) →
+ *     `proxy: true` with an unknown `proxy_type` and `'medium'` confidence.
+ *  5. Otherwise → `proxy: false`, `proxy_type: null`, `'low'` confidence.
  *
- * A `verifiedGoodBot === true` exemption is scoped to the data-center flag only; it does
- * not erase a residential or VPN signal. If both datacenter and residential evidence are
- * present, the data-center rule (1) takes precedence and both signals appear in `reason`.
+ * The CIDR BAD_IP bit is blocklist evidence only: it sets `blocklisted: true` and is
+ * audited in `reason`, but never claims `proxy: true` or a proxy type. The reserved
+ * CIDR PROXY bit is likewise evidence-only.
+ *
+ * A `verifiedGoodBot === true` exemption is scoped to the data-center flag only (provider
+ * flag or CIDR DATACENTER bit); it does not erase a residential, Tor or VPN signal. If
+ * both datacenter and residential evidence are present, the data-center rule (1) takes
+ * precedence and both signals appear in `reason`. No CIDR bit can ever produce a
+ * `'residential'` label — that requires an explicit residential signal.
  *
  * @param input The provider/network signals to evaluate. Defaults to `{}`. A `null`,
  *   primitive or array input is treated as an empty object.
@@ -204,6 +251,7 @@ export function resolveProxyDetails(input: ProxyDetailsInput = {}): ProxyDetails
   let vpn: unknown;
   let asnType: unknown;
   let asn: unknown;
+  let networkFlags: unknown;
   try {
     datacenterResult = source.datacenterResult;
     verifiedGoodBot = source.verifiedGoodBot;
@@ -211,25 +259,40 @@ export function resolveProxyDetails(input: ProxyDetailsInput = {}): ProxyDetails
     vpn = source.vpn;
     asnType = source.asnType;
     asn = source.asn;
+    networkFlags = source.networkFlags;
   } catch {
     // A throwing getter must not escape this module.
     datacenterResult = verifiedGoodBot = knownProxyPrefix = vpn = asnType = asn = undefined;
+    networkFlags = undefined;
   }
 
-  const datacenterEvidence = datacenterResult === true && verifiedGoodBot !== true;
+  // Additive CIDR flags (netIntelTable). The DATACENTER bit is treated exactly like an
+  // explicit datacenterResult=true: it labels 'data_center' and is suppressed by the
+  // verified good-bot exemption. No CIDR bit can ever produce a 'residential' label.
+  const flags = usableNetFlags(networkFlags);
+  const netDc = (flags & NET_FLAG_DATACENTER) !== 0;
+  const netVpn = (flags & NET_FLAG_VPN) !== 0;
+  const netTor = (flags & NET_FLAG_TOR) !== 0;
+  const netBadIp = (flags & NET_FLAG_BAD_IP) !== 0;
+  const netProxy = (flags & NET_FLAG_PROXY) !== 0; // reserved bit; evidence only
+
+  const datacenterEvidence = (datacenterResult === true || netDc) && verifiedGoodBot !== true;
   const hasKnownProxyPrefix = knownProxyPrefix === true;
   const residentialAsn = isResidentialAsnType(asnType);
   const residentialEvidence = hasKnownProxyPrefix || residentialAsn;
-  const vpnEvidence = vpn === true;
+  const torEvidence = netTor;
+  const vpnEvidence = vpn === true || netVpn;
 
   const reasons: string[] = [];
   let proxyType: ProxyDetails['proxy_type'];
   let confidence: ProxyDetails['confidence'];
+  let torBranchTaken = false;
 
   if (datacenterEvidence) {
     proxyType = 'data_center';
     confidence = 'high';
-    reasons.push('datacenterResult=true with no verified good-bot exemption');
+    if (datacenterResult === true) reasons.push('datacenterResult=true with no verified good-bot exemption');
+    if (netDc) reasons.push('CIDR table DATACENTER flag (netIntelTable) with no verified good-bot exemption');
     const asnValue = usableAsn(asn);
     if (asnValue !== null) reasons.push(`ASN ${asnValue}`);
     if (isDatacenterAsnType(asnType)) reasons.push('ASN type is hosting/datacenter');
@@ -240,10 +303,19 @@ export function resolveProxyDetails(input: ProxyDetailsInput = {}): ProxyDetails
     if (residentialAsn) reasons.push(`residential ASN type "${normalizeLabel(asnType)}"`);
     const asnValue = usableAsn(asn);
     if (asnValue !== null) reasons.push(`ASN ${asnValue}`);
+  } else if (torEvidence) {
+    proxyType = null;
+    confidence = 'high';
+    torBranchTaken = true;
+    reasons.push('tor exit node evidence from CIDR table TOR flag (netIntelTable)');
   } else if (vpnEvidence) {
     proxyType = null;
     confidence = 'medium';
-    reasons.push('VPN/relay signal present but proxy type is not classifiable');
+    reasons.push(
+      netVpn && vpn !== true
+        ? 'CIDR table VPN flag present but proxy type is not classifiable'
+        : 'VPN/relay signal present but proxy type is not classifiable',
+    );
   } else {
     proxyType = null;
     confidence = 'low';
@@ -251,8 +323,8 @@ export function resolveProxyDetails(input: ProxyDetailsInput = {}): ProxyDetails
   }
 
   // The verified-good-bot exemption is explicitly audited when it actually suppressed a
-  // would-be data-center finding (i.e. datacenterResult was true but the bot flag was set).
-  if (verifiedGoodBot === true && datacenterResult === true && !datacenterEvidence) {
+  // would-be data-center finding (provider flag or CIDR DATACENTER bit).
+  if (verifiedGoodBot === true && (datacenterResult === true || netDc) && !datacenterEvidence) {
     reasons.push('data_center flag suppressed by verified good-bot exemption');
   }
   // Surface a residential signal even when the data-center rule took precedence, so the
@@ -262,12 +334,24 @@ export function resolveProxyDetails(input: ProxyDetailsInput = {}): ProxyDetails
       ? 'residential known-proxy-prefix signal also present (data_center takes precedence)'
       : `residential ASN type "${normalizeLabel(asnType)}" also present (data_center takes precedence)`);
   }
+  // Tor evidence is reported even when a more specific label took precedence, so the audit
+  // trail never hides it.
+  if (torEvidence && !torBranchTaken) {
+    reasons.push('CIDR table TOR flag also present (more specific label takes precedence)');
+  }
+  // Reserved PROXY bit (no current feed sets it): honest evidence-only note, never a claim.
+  if (netProxy) reasons.push('CIDR table PROXY flag present (evidence only)');
+  // Blocklist evidence is always surfaced; it never claims proxy or a proxy type by itself.
+  if (netBadIp) reasons.push('blocklist evidence present (CIDR table BAD_IP flag, ipsum level 3)');
 
   return {
-    proxy: datacenterEvidence || residentialEvidence || vpnEvidence,
+    proxy: datacenterEvidence || residentialEvidence || torEvidence || vpnEvidence,
     proxy_type: proxyType,
     confidence,
     reason: reasons.join('; '),
+    tor_exit: torEvidence,
+    blocklisted: netBadIp,
+    network_flags: flags,
   };
 }
 
