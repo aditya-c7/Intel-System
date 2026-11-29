@@ -13,6 +13,9 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { composeBotVerdict, type BotVerdictInput } from '../src/server/agents/botVerifier';
+import { RADAR_WBA_SIGNERS } from '../src/lib/radarWbaSigners';
+import { verifyWebBotAuth } from '../src/lib/wbaVerifier';
 import {
   buildSignatureBase,
   directoryUrlFor,
@@ -24,6 +27,7 @@ import {
   type DirectoryCache,
   type FetchLike,
   type FetchLikeResponse,
+  type Jwk,
   type SubtleLike,
 } from '../src/lib/webBotAuth';
 
@@ -43,6 +47,26 @@ interface FixtureCase {
   fetchFails?: boolean;
 }
 
+interface RadarSignerKeyFixture {
+  kty: string;
+  crv?: string;
+  x?: string;
+  kid?: string;
+  jkt: string;
+  alg?: string;
+}
+
+interface RadarSignerFixture {
+  agentId: string;
+  operator: string;
+  trustScope: 'domain_well_known' | 'exact_uri';
+  canonicalAgentUri: string;
+  directoryUrl: string;
+  directoryHosts: string[];
+  category: string;
+  keys: RadarSignerKeyFixture[];
+}
+
 interface Fixture {
   vector: { name: string; kty: string; crv: string; x: string; d: string; keyid: string };
   context: {
@@ -57,6 +81,12 @@ interface Fixture {
   };
   validInput: string;
   cases: FixtureCase[];
+  radar: {
+    domainSigner: RadarSignerFixture;
+    exactSigner: RadarSignerFixture;
+    siblingAgentUri: string;
+    formats: Record<string, string>;
+  };
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -64,6 +94,7 @@ const fx = JSON.parse(readFileSync(path.join(here, 'fixtures', 'web-bot-auth.jso
 const subtle = webcrypto.subtle as unknown as SubtleLike;
 const { x, d, keyid } = fx.vector;
 const { authority, nowMs, created, expires, agentLegacy, agentDictionary, directoryUrl } = fx.context;
+const radar = fx.radar;
 
 /* -------------------------------------------------------------------------- */
 /* Reporting                                                                   */
@@ -549,6 +580,331 @@ async function run(): Promise<void> {
     assert.equal(p.error, 'duplicate_signature_header');
     const q = parseSignatureHeaders(dummySignature(), fx.validInput, [agentLegacy, agentLegacy]);
     assert.equal(q.error, 'duplicate_signature_agent');
+  });
+
+  section('H. Radar snapshot anchors (domain_well_known / exact_uri)');
+
+  await check('H1', 'domain_well_known key kid equals computed jkt and is bound to its canonical agent URI', async () => {
+    const signer = radar.domainSigner;
+    const key = signer.keys[0];
+    assert.equal(signer.trustScope, 'domain_well_known');
+    assert.equal(await jwkThumbprint(key.x as string, subtle), key.jkt);
+    assert.equal(key.kid, key.jkt);
+    assert.equal(key.kid, keyid); // frozen RFC 8037 vector is the snapshot key
+    assert.equal(new URL(signer.canonicalAgentUri).origin, signer.canonicalAgentUri);
+    assert.equal(directoryUrlFor(signer.canonicalAgentUri), signer.directoryUrl);
+    assert.ok(signer.directoryHosts.includes(new URL(signer.canonicalAgentUri).hostname));
+    assert.ok(Array.isArray(RADAR_WBA_SIGNERS));
+  });
+
+  await check('H2', 'real Ed25519 signature verifies against the snapshot key with zero fetches', async () => {
+    const signer = radar.domainSigner;
+    const req = await buildValidRequest(radar.formats.bare);
+    const calls: FetchCall[] = [];
+    const out = await verifyWebBotAuthRequest({
+      ...req,
+      nowMs,
+      subtle,
+      cache: new Map(),
+      keyScope: signer.canonicalAgentUri,
+      snapshotKeys: signer.keys as unknown as Jwk[],
+      fetch: stubFetch(directory, calls),
+    });
+    assert.equal(out.kind, 'VALID', JSON.stringify(out));
+    if (out.kind === 'VALID') {
+      assert.equal(out.keySource, 'snapshot');
+      assert.equal(out.keyid, signer.keys[0].kid);
+      assert.equal(out.agentUrl, signer.canonicalAgentUri);
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  await check('H3', 'a key cached for one canonical agent URI cannot verify a sibling agent', async () => {
+    const cache: DirectoryCache = new Map();
+    const scopeA = radar.domainSigner.canonicalAgentUri;
+    const first = await verifyWebBotAuthRequest({
+      ...(await buildValidRequest(radar.formats.bare)),
+      nowMs,
+      subtle,
+      cache,
+      keyScope: scopeA,
+      fetch: stubFetch(directory, []),
+    });
+    assert.equal(first.kind, 'VALID');
+    assert.ok(Array.from(cache.keys()).some((k) => k.startsWith(`${scopeA}\u0000`)));
+
+    const calls: FetchCall[] = [];
+    const second = await verifyWebBotAuthRequest({
+      ...(await buildValidRequest(`"${radar.siblingAgentUri}"`)),
+      nowMs,
+      subtle,
+      cache,
+      keyScope: radar.siblingAgentUri,
+      fetch: stubFetch(directory, calls, true),
+    });
+    assert.equal(second.kind, 'NEUTRAL', JSON.stringify(second));
+    assert.equal(calls.length, 1); // no cross-scope key reuse
+  });
+
+  await check('H4', 'a different key claiming the snapshot kid fails signature verification', async () => {
+    const forgedKeys = [{ ...radar.domainSigner.keys[0], x: secondJwk.x as string }] as unknown as Jwk[];
+    const req = await buildValidRequest();
+    const out = await verifyWebBotAuthRequest({
+      ...req, nowMs, subtle, cache: new Map(), snapshotKeys: forgedKeys,
+    });
+    assert.equal(out.kind, 'INVALID', JSON.stringify(out));
+    if (out.kind === 'INVALID') assert.equal(out.reason, 'signature_mismatch');
+  });
+
+  await check('H5', 'key_not_in_snapshot is NEUTRAL and never VALID', async () => {
+    const req = await buildValidRequest();
+    const otherKey = { kty: 'OKP', crv: 'Ed25519', x: secondJwk.x as string } as unknown as Jwk;
+    for (const snapshotKeys of [[], [otherKey]] as Jwk[][]) {
+      const out = await verifyWebBotAuthRequest({
+        ...req, nowMs, subtle, cache: new Map(), snapshotKeys,
+        keyScope: radar.domainSigner.canonicalAgentUri,
+        fetch: stubFetch(directory, []),
+      });
+      assert.equal(out.kind, 'NEUTRAL', JSON.stringify(out));
+      if (out.kind === 'NEUTRAL') assert.equal(out.reason, 'key_not_in_snapshot');
+    }
+  });
+
+  await check('H6', 'snapshot-backed anchor reports status key_not_in_snapshot and never fetches', async () => {
+    const req = await buildValidRequest(radar.formats.bare);
+    const out = await verifyWebBotAuth({
+      headers: {
+        signature: req.rawSignature,
+        'signature-input': req.rawInput,
+        'signature-agent': req.rawAgent,
+      },
+      authority,
+      nowMs,
+      subtle: webcrypto.subtle as unknown as SubtleCrypto,
+      trust: [{
+        agentId: radar.domainSigner.agentId,
+        operator: radar.domainSigner.operator,
+        trustScope: 'domain_well_known',
+        directoryHosts: ['agent.example'],
+        category: 'ai_agent',
+        keys: [], // snapshot is present, but the signing key is absent
+      }],
+      fetchDirectory: async () => { throw new Error('snapshot-backed signer must not fetch'); },
+    });
+    assert.equal(out.status, 'key_not_in_snapshot');
+    assert.equal(out.reason, 'key_not_in_snapshot');
+    assert.equal(out.outcome, 'NEUTRAL');
+    assert.equal(out.verified, false);
+  });
+
+  section('I. Signature-Agent formats and exact_uri scoping');
+
+  await check('I1', 'exact_uri uses the exact normalized path and never appends the well-known path', () => {
+    const signer = radar.exactSigner;
+    assert.equal(signer.trustScope, 'exact_uri');
+    assert.equal(directoryUrlFor(signer.canonicalAgentUri), signer.directoryUrl);
+    assert.equal(directoryUrlFor(`${signer.canonicalAgentUri}/`), signer.directoryUrl);
+    assert.equal(new URL(signer.canonicalAgentUri).pathname, '/agents/radar');
+    assert.ok(!signer.directoryUrl.includes('/.well-known/'));
+    assert.notEqual(directoryUrlFor(radar.siblingAgentUri), signer.directoryUrl);
+  });
+
+  await check('I2', 'sibling paths on the same host are not the exact_uri anchor', () => {
+    const signer = radar.exactSigner;
+    assert.equal(new URL(radar.siblingAgentUri).host, new URL(signer.canonicalAgentUri).host);
+    assert.notEqual(radar.siblingAgentUri, signer.canonicalAgentUri);
+    assert.notEqual(directoryUrlFor(radar.siblingAgentUri), directoryUrlFor(signer.canonicalAgentUri));
+  });
+
+  await check('I3', 'bare, dictionary g="...", and explicit JWK Set URI forms all verify', async () => {
+    const agents = [
+      radar.formats.bare,
+      radar.formats.dictionaryG,
+      radar.formats.wellKnownUri,
+      radar.formats.pathUri,
+    ];
+    for (const agent of agents) {
+      const parsed = parseSignatureHeaders(dummySignature(), fx.validInput, agent);
+      assert.equal(parsed.error, null, `${agent}: ${parsed.error}`);
+      assert.ok(parsed.agentUrl, agent);
+      const req = await buildValidRequest(agent);
+      const out = await verifyRequest(req, stubFetch(directory, []), new Map());
+      assert.equal(out.kind, 'VALID', `${agent}: ${JSON.stringify(out)}`);
+    }
+  });
+
+  await check('I4', 'parameterized Signature-Agent members are never trusted', async () => {
+    const p = parseSignatureHeaders(dummySignature(), fx.validInput, radar.formats.parameterized);
+    assert.ok(p.error, 'expected parameterized member to be rejected');
+    assert.equal(p.agentUrl, null);
+    const policy = enforcePolicy(p, nowMs);
+    assert.equal(policy.ok, false);
+    assert.equal(policy.reason, 'invalid_signature_agent');
+    assert.equal(resolveOutcome({ state: 'policy_error', reason: policy.reason as string }).kind, 'INVALID');
+
+    const keyedInput = fx.validInput.replace('"signature-agent"', '"signature-agent";key="g"');
+    const q = parseSignatureHeaders(dummySignature(), keyedInput, radar.formats.parameterized);
+    assert.equal(q.error, 'invalid_signature_agent');
+    assert.equal(q.agentUrl, null);
+  });
+
+  await check('I5', 'signature-agent coverage is mandatory before any fetch', async () => {
+    const c = fx.cases.find((item) => item.id === 'invalid-signature-agent-not-covered') as FixtureCase;
+    const parsed = parseSignatureHeaders(dummySignature(), c.input as string, agentLegacy);
+    assert.equal(parsed.error, null);
+    assert.equal(enforcePolicy(parsed, nowMs).reason, c.reason);
+    const calls: FetchCall[] = [];
+    const req = await buildValidRequest(agentLegacy, authority, c.input as string);
+    const out = await verifyWebBotAuthRequest({
+      ...req, nowMs, subtle, cache: new Map(), fetch: stubFetch(directory, calls),
+    });
+    assert.equal(out.kind, 'INVALID');
+    if (out.kind === 'INVALID') assert.equal(out.reason, c.reason);
+    assert.equal(calls.length, 0);
+  });
+
+  await check('I6', 'exact_uri anchor verifies the exact path and rejects a sibling path on the same host', async () => {
+    const anchor = {
+      agentId: radar.exactSigner.agentId,
+      operator: radar.exactSigner.operator,
+      trustScope: 'exact_uri' as const,
+      canonicalAgentUri: radar.exactSigner.canonicalAgentUri,
+      directoryUrl: radar.exactSigner.directoryUrl,
+      directoryHosts: [],
+      category: 'ai_agent',
+      keys: radar.domainSigner.keys,
+    };
+    const verifyWith = async (agent: string) => {
+      const req = await buildValidRequest(agent);
+      return verifyWebBotAuth({
+        headers: {
+          signature: req.rawSignature,
+          'signature-input': req.rawInput,
+          'signature-agent': req.rawAgent,
+        },
+        authority,
+        nowMs,
+        subtle: webcrypto.subtle as unknown as SubtleCrypto,
+        trust: [anchor],
+        fetchDirectory: async () => { throw new Error('snapshot-backed signer must not fetch'); },
+      });
+    };
+    const exact = await verifyWith(radar.formats.pathUri);
+    assert.equal(exact.status, 'verified', JSON.stringify(exact));
+    assert.equal(exact.trustScope, 'exact_uri');
+    assert.equal(exact.canonicalAgentUri, radar.exactSigner.canonicalAgentUri);
+
+    const sibling = await verifyWith(`"${radar.siblingAgentUri}"`);
+    assert.equal(sibling.status, 'unknown_signer', JSON.stringify(sibling));
+    assert.equal(sibling.verified, false);
+  });
+
+  section('J. Trust boundary, category precedence and builder sanity');
+
+  await check('J1', 'unlisted Signature-Agent host -> status unknown_signer', async () => {
+    const req = await buildValidRequest('"https://unlisted.example"');
+    const out = await verifyWebBotAuth({
+      headers: {
+        signature: req.rawSignature,
+        'signature-input': req.rawInput,
+        'signature-agent': req.rawAgent,
+      },
+      authority,
+      nowMs,
+      subtle: webcrypto.subtle as unknown as SubtleCrypto,
+    });
+    assert.equal(out.status, 'unknown_signer');
+    assert.equal(out.reason, 'unknown_signer');
+    assert.equal(out.verified, false);
+  });
+
+  await check('J2', 'pinned anchor takes precedence over a duplicate Radar-derived entry', async () => {
+    const pinnedAuthority = 'pinned.example';
+    const req = await buildValidRequest(radar.formats.bare, pinnedAuthority);
+    const pinned = {
+      agentId: 'radar_vector_agent',
+      operator: 'Pinned Operator',
+      directoryHosts: ['agent.example'],
+      category: 'ai_agent',
+    };
+    const duplicateRadarEntry = {
+      agentId: 'radar_vector_agent',
+      operator: 'Radar Operator',
+      directoryHosts: ['agent.example'],
+      category: 'ai_agent',
+    };
+    const out = await verifyWebBotAuth({
+      headers: {
+        signature: req.rawSignature,
+        'signature-input': req.rawInput,
+        'signature-agent': req.rawAgent,
+      },
+      authority: pinnedAuthority,
+      nowMs,
+      subtle: webcrypto.subtle as unknown as SubtleCrypto,
+      trust: [pinned, duplicateRadarEntry],
+      fetchDirectory: async () => ({ body: directory.body, headers: directory.headers }),
+    });
+    assert.equal(out.status, 'verified', JSON.stringify(out));
+    assert.equal(out.operator, 'Pinned Operator');
+    assert.equal(out.agentId, 'radar_vector_agent');
+
+    // Once the facade consumes the Radar snapshot, pinned anchors must still be merged first.
+    const verifierSource = readFileSync(new URL('../src/lib/wbaVerifier.ts', import.meta.url), 'utf8');
+    if (verifierSource.includes('RADAR_WBA_SIGNERS')) {
+      assert.match(
+        verifierSource,
+        /mergeTrustedSigners\(\s*WBA_PINNED_TRUSTED_SIGNERS[\s\S]{0,200}RADAR_WBA_SIGNERS/,
+      );
+      assert.match(verifierSource, /domain_well_known/);
+      assert.match(verifierSource, /exact_uri/);
+    }
+  });
+
+  await check('J3', 'invalid/forged WBA signature is never overridden by verifiedBotCategory', () => {
+    const input = {
+      webBotAuth: {
+        verified: false,
+        outcome: 'INVALID',
+        result: 'invalid',
+        status: 'invalid',
+        identity: 'unknown',
+        reason: 'signature_mismatch',
+        category: 'ai_agent',
+        bot_id: 'GPTBot',
+        operator: 'OpenAI',
+      },
+      directory: { status: 'unknown', category: 'ai_agent', bot_id: 'GPTBot' },
+      userAgent: 'GPTBot',
+      uaLooksLikeBot: true,
+      category: 'ai_agent',
+      verifiedBotCategory: 'ai_agent',
+    } as BotVerdictInput & { verifiedBotCategory?: string };
+    const verdict = composeBotVerdict(input);
+    assert.equal(verdict.verified, false);
+    assert.notEqual(verdict.verdict, 'good');
+    assert.ok(!verdict.reason_ids.includes('signed-agent'));
+    assert.ok(!verdict.reason_ids.includes('verified-agent'));
+    assert.ok(/spoof/i.test(verdict.reason), verdict.reason);
+  });
+
+  await check('J4', 'bot verdict source gates any category-only path on a valid WBA signature', () => {
+    const source = readFileSync(new URL('../src/server/agents/botVerifier.ts', import.meta.url), 'utf8');
+    assert.match(source, /isWbaValid\(webBotAuth\)/);
+    if (source.includes('verifiedBotCategory')) {
+      const at = source.indexOf('verifiedBotCategory');
+      const window = source.slice(Math.max(0, at - 400), at + 400);
+      assert.ok(/isWbaValid|INVALID|spoof/i.test(window));
+    }
+  });
+
+  await check('J5', 'build-radar-signers refuses to overwrite the snapshot on a 0-signer response', () => {
+    const source = readFileSync(new URL('../scripts/build-radar-signers.mjs', import.meta.url), 'utf8');
+    assert.match(source, /signers\.length\s*===\s*0\s*&&\s*!force/);
+    assert.match(source, /ABORT[^\n]*0 signers produced; refusing to overwrite/);
+    const guardAt = source.indexOf('signers.length === 0 && !force');
+    const writeAt = source.indexOf('writeFile(OUTPUT_FILE');
+    assert.ok(guardAt > 0 && writeAt > guardAt, 'the 0-signer guard must return before writeFile');
   });
 }
 

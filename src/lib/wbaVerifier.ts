@@ -3,17 +3,22 @@
  *
  * ALL cryptographic work is delegated to the vendored, pure helper `src/lib/webBotAuth.ts`:
  * byte-identical RFC 9421 signature base (NO trailing LF), structured-field parsing, RFC 8037
- * keyid thumbprints, ED25519 verification, Signature-Agent bare-origin + dictionary support,
- * Content-Digest + directory possession proof, and the NEUTRAL / VALID / INVALID tri-state.
+ * keyid thumbprints, ED25519 verification, Signature-Agent legacy / dictionary / direct JWK Set
+ * URI support, multi-label signature iteration, and the NEUTRAL / VALID / INVALID tri-state.
  * Nothing in this file re-implements a signature base or a key lookup — that is where the old
  * verifier diverged from the spec (trailing LF, unproven directories, two anchors only).
  *
- * This facade adds only:
- *   - operator TRUST ANCHORS (an unverified Signature-Agent host is never fetched, so this is
- *     also the SSRF boundary);
+ * Protocol-01 adjustments owned by this facade:
+ *   - operator TRUST ANCHORS (an unverified Signature-Agent is never fetched, so this is also
+ *     the SSRF boundary); the RADAR snapshot is merged AFTER the pinned WBA_TRUSTED_SIGNERS
+ *     anchors and deduped;
+ *   - `trustScope: domain_well_known` (host + origin/well-known) vs `exact_uri` (normalized full
+ *     JWK Set URI). An explicit path is ALWAYS exact_uri and never gets a well-known suffix;
+ *   - snapshot keys are looked up by (canonicalAgentUri, jwk.kid | RFC 7638 jkt) with JWK
+ *     nbf/exp honoured. There is ZERO runtime fetch against a snapshot; a missing key yields
+ *     `key_not_in_snapshot` and fails open to IP/edge checks;
  *   - mapping the helper's tri-state outcome onto the legacy `WbaStatus` vocabulary;
- *   - additive proof fields (`reason`, `identity`, `verification_method`, `category`, `outcome`)
- *     for the server / `composeBotVerdict` to consume;
+ *   - additive proof fields for the server / `composeBotVerdict` to consume;
  *   - a BOUNDED in-memory result cache keyed by a signature nonce. Expiry is lazy on insert —
  *     no Durable Object alarms, no timers, no platform state at import time.
  *
@@ -25,18 +30,38 @@ import {
   directoryUrlFor,
   jwkThumbprint,
   parseSignatureHeaders,
+  parseSignatureHeadersMulti,
   verifyWebBotAuthRequest,
   type DirectoryCache,
   type FetchLike,
   type HeaderValue,
+  type Jwk,
   type ParsedWebBotAuth,
   type SubtleLike,
   type WebBotAuthOutcome,
 } from './webBotAuth';
+import { RADAR_WBA_SIGNERS } from './radarWbaSigners';
 
 /* -------------------------------------------------------------------------- */
 /* Public types (legacy surface kept, additive fields marked)                  */
 /* -------------------------------------------------------------------------- */
+
+/** One key in a trusted, offline JWKS snapshot (RADAR or operator supplied). */
+export interface WbaSnapshotKey {
+  kty?: string;
+  crv?: string;
+  /** Ed25519 public key (base64url). RSA-only snapshot entries are skipped at verify time. */
+  x?: string;
+  kid?: string;
+  /** RFC 7638 thumbprint; used as a keyid alias when `kid` is absent (RADAR schema). */
+  jkt?: string;
+  alg?: string;
+  use?: string;
+  /** Seconds since epoch; the key is not valid before this time. */
+  nbf?: number;
+  /** Seconds since epoch; the key is not valid after this time. */
+  exp?: number;
+}
 
 export interface WbaParsed {
   present: boolean;
@@ -46,12 +71,22 @@ export interface WbaParsed {
   created: number | null;
   expires: number | null;
   covered: string[];
+  /** Additive: raw covered identifiers (with `;key="..."`) aligned with `covered`. */
+  coveredIdentifiers?: string[];
   rawSignatureInput: string;
   signatureBytes: Uint8Array | null;
   agentHost: string | null;
   agentOrigin: string | null;
   /** Additive: exact Signature-Agent component value used in the signature base. */
   agentComponentValue?: string | null;
+  /** Additive: full selected Signature-Agent / JWK Set URI. */
+  agentUri?: string | null;
+  /** Additive: normalized URI used for exact trust + key scoping. */
+  canonicalAgentUri?: string | null;
+  agentForm?: 'legacy' | 'dictionary' | null;
+  /** Additive: every Signature-Input label in the request. */
+  labels?: string[];
+  signatureCount?: number;
 }
 
 export type WbaStatus =
@@ -61,7 +96,8 @@ export type WbaStatus =
   | 'unknown_signer'
   | 'unsupported'
   | 'unavailable'
-  | 'absent';
+  | 'absent'
+  | 'key_not_in_snapshot';
 
 export interface WbaVerification {
   status: WbaStatus;
@@ -84,8 +120,18 @@ export interface WbaVerification {
   category?: string | null;
   /** The helper's tri-state outcome, published verbatim. */
   outcome?: 'NEUTRAL' | 'VALID' | 'INVALID' | null;
-  /** Directory URL that supplied the key (additive telemetry). */
+  /** Directory / JWK Set URL that supplied the key (additive telemetry). */
   directoryUrl?: string | null;
+  /** Additive: normalized agent URI that selected the trust anchor. */
+  canonicalAgentUri?: string | null;
+  /** Additive: scope of the matched trust anchor. */
+  trustScope?: 'domain_well_known' | 'exact_uri' | null;
+  /** Additive: full Signature-Agent URI for the matched signature. */
+  agentUri?: string | null;
+  /** Additive: Signature-Input label that carried the matched signature. */
+  matchedLabel?: string | null;
+  /** Additive: number of Signature-Input labels presented. */
+  signatureCount?: number;
 }
 
 export interface WbaTrustedSigner {
@@ -100,6 +146,14 @@ export interface WbaTrustedSigner {
   pinnedKeyIds?: readonly string[];
   requirePinnedKey?: boolean;
   directoryUrl?: string;
+  /** `domain_well_known` (legacy host-based) or `exact_uri` (normalized JWK Set URI). */
+  trustScope?: 'domain_well_known' | 'exact_uri';
+  /** Required for `exact_uri`; the normalized JWK Set URI this signer is allowed to sign from. */
+  canonicalAgentUri?: string;
+  /** Offline / pinned JWKS snapshot. When present, NO runtime fetch is performed. */
+  keys?: readonly WbaSnapshotKey[];
+  /** Alternate JWKS snapshot container. */
+  jwks?: { keys?: readonly WbaSnapshotKey[] } | readonly WbaSnapshotKey[];
 }
 
 export interface WbaVerifyOptions {
@@ -107,8 +161,9 @@ export interface WbaVerifyOptions {
   authority?: string;
   nowMs?: number;
   trust?: readonly WbaTrustedSigner[];
-  /** Legacy fetch hook. Return the well-known directory body; include full headers to satisfy
-   * the directory Content-Digest + possession-proof checks in `webBotAuth.ts`. */
+  /** Legacy fetch hook. Return the JWK Set body; include full headers to satisfy the
+   * directory Content-Digest + possession-proof checks in `webBotAuth.ts`. Never used for a
+   * snapshot-backed signer. */
   fetchDirectory?: (url: string) => Promise<{
     body: string;
     cacheControl?: string;
@@ -119,23 +174,33 @@ export interface WbaVerifyOptions {
   /** Native helper cache, when a caller wants cross-request key reuse. */
   directoryCache?: DirectoryCache;
   subtle?: SubtleCrypto;
+  /** Optional future capability. Defaults off and is NEVER used to fetch in this change. */
+  allowTrustedKeyRefresh?: boolean;
 }
+
+/**
+ * Optional trusted-key refresh flag. Readable by callers but defaults off; this change never
+ * fetches a trusted key, so the value is intentionally inert.
+ */
+export const WBA_ALLOW_TRUSTED_KEY_REFRESH = false;
 
 /* -------------------------------------------------------------------------- */
 /* Trust anchors                                                              */
 /* -------------------------------------------------------------------------- */
 
+const WELL_KNOWN_SUFFIX = '/.well-known/http-message-signatures-directory';
+
 /**
- * Allowlisted first-party Web Bot Auth signers. A signature is verified ONLY against a key
- * published in the signer's own `.well-known/http-message-signatures-directory`, and the helper
- * authenticates that directory with Content-Digest + a possession signature before using it.
+ * Pinned, operator-maintained first-party Web Bot Auth signers. These eight entries keep their
+ * original semantics; the RADAR snapshot is merged after them (see `WBA_TRUSTED_SIGNERS`).
  * Host matching is exact (plus explicitly listed first-party suffixes) — never a cloud ASN.
  */
-export const WBA_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
+const WBA_PINNED_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
   {
     agentId: 'manus_bot',
     operator: 'Manus',
     directoryHosts: ['api.manus.im', 'manus.im', 'manus.ai'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
     requirePinnedKey: false,
     directoryUrl: 'https://api.manus.im/.well-known/http-message-signatures-directory',
@@ -144,6 +209,7 @@ export const WBA_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
     agentId: 'grok_agent',
     operator: 'xAI',
     directoryHosts: ['cursorusercontent.com'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
     requirePinnedKey: true,
     pinnedKeyX: ['STDZXOMW-Cg7paRpv_BtjujEHIQVNbzidfjY9M9w6hc'],
@@ -157,39 +223,127 @@ export const WBA_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
     // Google publishes a bare-origin Signature-Agent (`https://agent.bot.goog`).
     directoryHosts: ['agent.bot.goog'],
     directoryHostSuffixes: ['.bot.goog'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
   {
     agentId: 'openai_agent',
     operator: 'OpenAI',
     directoryHosts: ['openai.com', 'chatgpt.com'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
   {
     agentId: 'anthropic_agent',
     operator: 'Anthropic',
     directoryHosts: ['anthropic.com', 'claude.ai'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
   {
     agentId: 'cloudflare_agent',
     operator: 'Cloudflare',
     directoryHosts: ['cloudflare.com'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
   {
     agentId: 'perplexity_agent',
     operator: 'Perplexity',
     directoryHosts: ['perplexity.ai', 'perplexity.com', 'www.perplexity.com'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
   {
     agentId: 'mistral_agent',
     operator: 'Mistral',
     directoryHosts: ['mistral.ai'],
+    trustScope: 'domain_well_known',
     category: 'ai_agent',
   },
 ];
+
+function isPinnedSigner(signer: WbaTrustedSigner): boolean {
+  return (
+    signer.requirePinnedKey === true ||
+    (signer.pinnedKeyIds?.length ?? 0) > 0 ||
+    (signer.pinnedKeyX?.length ?? 0) > 0
+  );
+}
+
+/**
+ * Normalize a JWK Set URI for exact matching and key scoping. No fragment or credentials,
+ * lowercase host, default port removed, trailing slash normalized (a bare origin keeps `/`).
+ */
+function canonicalizeAgentUri(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol.toLowerCase() !== 'https:') return null;
+    if (url.username || url.password || url.hash) return null;
+    url.hostname = url.hostname.toLowerCase();
+    if (url.port === '443') url.port = '';
+    let path = url.pathname.replace(/\/+$/, '');
+    if (!path) path = '/';
+    url.pathname = path;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function agentPathKind(canonicalUri: string): 'origin' | 'well_known' | 'explicit' {
+  let path: string;
+  try {
+    path = new URL(canonicalUri).pathname.replace(/\/+$/, '') || '/';
+  } catch {
+    return 'explicit';
+  }
+  if (path === '/') return 'origin';
+  if (path === WELL_KNOWN_SUFFIX) return 'well_known';
+  return 'explicit';
+}
+
+function signerScope(signer: WbaTrustedSigner): 'domain_well_known' | 'exact_uri' {
+  return signer.trustScope ?? (signer.canonicalAgentUri ? 'exact_uri' : 'domain_well_known');
+}
+
+function signersConflict(a: WbaTrustedSigner, b: WbaTrustedSigner): boolean {
+  const au = canonicalizeAgentUri(a.canonicalAgentUri);
+  const bu = canonicalizeAgentUri(b.canonicalAgentUri);
+  if (au !== null && bu !== null && au === bu) return true;
+  const hosts = new Set(a.directoryHosts.map((host) => host.toLowerCase()));
+  return b.directoryHosts.some((host) => hosts.has(host.toLowerCase()));
+}
+
+/** Merge extra anchors AFTER the pinned ones, dedupe by canonical URI + hosts. Pinned wins. */
+function mergeTrustedSigners(
+  base: readonly WbaTrustedSigner[],
+  extra: readonly WbaTrustedSigner[],
+): readonly WbaTrustedSigner[] {
+  const merged: WbaTrustedSigner[] = [];
+  for (const candidate of [...base, ...extra]) {
+    if (!candidate) continue;
+    const index = merged.findIndex((existing) => signersConflict(existing, candidate));
+    if (index < 0) {
+      merged.push(candidate);
+      continue;
+    }
+    const existing = merged[index];
+    if (isPinnedSigner(candidate) && !isPinnedSigner(existing)) merged[index] = candidate;
+    // Otherwise the earlier (pinned, or first-declared) entry wins.
+  }
+  return merged;
+}
+
+/** All trusted anchors: the pinned eight first, then the RADAR snapshot (deduped). */
+export const WBA_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = mergeTrustedSigners(
+  WBA_PINNED_TRUSTED_SIGNERS,
+  RADAR_WBA_SIGNERS as readonly WbaTrustedSigner[],
+);
+
+/** Explicit alias for consumers that want to make the merged set unambiguous. */
+export const WBA_EFFECTIVE_TRUSTED_SIGNERS = WBA_TRUSTED_SIGNERS;
 
 /* -------------------------------------------------------------------------- */
 /* Internal helpers                                                           */
@@ -228,12 +382,69 @@ function hostFromAgentUrl(agentUrl: string | null): string | null {
   }
 }
 
-function matchesTrustAnchor(signer: WbaTrustedSigner, host: string): boolean {
-  const lower = host.toLowerCase();
-  if (signer.directoryHosts.some((candidate) => candidate.toLowerCase() === lower)) return true;
+/** Match an agent URI to a trust anchor under that anchor's declared scope. */
+function matchesTrustAnchor(signer: WbaTrustedSigner, canonicalUri: string): boolean {
+  if (signerScope(signer) === 'exact_uri') {
+    const expected = canonicalizeAgentUri(signer.canonicalAgentUri ?? signer.directoryUrl);
+    return expected !== null && expected === canonicalUri;
+  }
+  // domain_well_known: host allowlist plus a bare origin or the legacy well-known path.
+  const kind = agentPathKind(canonicalUri);
+  if (kind === 'explicit') return false;
+  let host: string;
+  try {
+    host = new URL(canonicalUri).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (signer.directoryHosts.some((candidate) => candidate.toLowerCase() === host)) return true;
   return (signer.directoryHostSuffixes ?? []).some(
-    (suffix) => suffix.length > 1 && lower.endsWith(suffix.toLowerCase()),
+    (suffix) => suffix.length > 1 && host.endsWith(suffix.toLowerCase()),
   );
+}
+
+function findSigner(
+  trust: readonly WbaTrustedSigner[],
+  canonicalUri: string,
+): WbaTrustedSigner | null {
+  const candidates = trust.filter((signer) => matchesTrustAnchor(signer, canonicalUri));
+  if (candidates.length === 0) return null;
+  const pinned = candidates.filter(isPinnedSigner);
+  if (pinned.length > 0) return pinned[0]; // pinned entries always win
+  const exact = candidates.filter((signer) => signerScope(signer) === 'exact_uri');
+  return exact[0] ?? candidates[0];
+}
+
+function toHelperJwk(key: WbaSnapshotKey): Jwk {
+  const jwk: Jwk = { kty: 'OKP', crv: 'Ed25519', x: key.x as string };
+  if (key.kid) jwk.kid = key.kid;
+  if (Number.isFinite(key.nbf)) jwk.nbf = key.nbf as number;
+  if (Number.isFinite(key.exp)) jwk.exp = key.exp as number;
+  return jwk;
+}
+
+/** Accept both `keys: [...]` and `jwks: { keys: [...] }` (and a bare `jwks: [...]`) snapshots. */
+function snapshotKeyList(value: WbaTrustedSigner['jwks']): readonly WbaSnapshotKey[] | undefined {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) return value as readonly WbaSnapshotKey[];
+  return (value as { keys?: readonly WbaSnapshotKey[] }).keys;
+}
+
+/** Normalize a signer's snapshot into helper JWKs; `present` means "never fetch for this signer". */
+function snapshotKeysFor(signer: WbaTrustedSigner): { present: boolean; keys: Jwk[] } {
+  const raw = signer.keys ?? snapshotKeyList(signer.jwks);
+  if (raw === undefined) return { present: false, keys: [] };
+  const keys: Jwk[] = [];
+  for (const item of raw) {
+    if (!item || typeof item.x !== 'string') continue;
+    if (item.kty && item.kty !== 'OKP') continue;
+    if (item.crv && item.crv !== 'Ed25519') continue;
+    const jwk = toHelperJwk(item);
+    // RADAR publishes the RFC 7638 thumbprint as `jkt`; accept it as a keyid alias.
+    if (!jwk.kid && item.jkt) jwk.kid = item.jkt;
+    keys.push(jwk);
+  }
+  return { present: true, keys };
 }
 
 function resolveAuthority(opts: WbaVerifyOptions, headers: WbaHeaders): string {
@@ -247,9 +458,7 @@ function resolveAuthority(opts: WbaVerifyOptions, headers: WbaHeaders): string {
   return '';
 }
 
-/** Adapt the legacy `fetchDirectory` hook to the helper's FetchLike. Full headers (including
- * Content-Digest and the directory Signature / Signature-Input) must be supplied by the caller;
- * a body-only hook deliberately fails closed because the directory cannot be authenticated. */
+/** Adapt the legacy `fetchDirectory` hook to the helper's FetchLike. Never given to snapshots. */
 function toFetchLike(hook: WbaVerifyOptions['fetchDirectory']): FetchLike | undefined {
   if (typeof hook !== 'function') return undefined;
   return async (url) => {
@@ -340,11 +549,17 @@ export function parseWbaHeaders(headers: WbaHeaders): WbaParsed {
     created: null,
     expires: null,
     covered: [],
+    coveredIdentifiers: [],
     rawSignatureInput: '',
     signatureBytes: null,
     agentHost: null,
     agentOrigin: null,
     agentComponentValue: null,
+    agentUri: null,
+    canonicalAgentUri: null,
+    agentForm: null,
+    labels: [],
+    signatureCount: 0,
   };
   try {
     const bag = headers || {};
@@ -353,6 +568,13 @@ export function parseWbaHeaders(headers: WbaHeaders): WbaParsed {
       asHeaderValue(headerValues(bag, 'signature-input')),
       asHeaderValue(headerValues(bag, 'signature-agent')),
     );
+    const set = parseSignatureHeadersMulti(
+      asHeaderValue(headerValues(bag, 'signature')),
+      asHeaderValue(headerValues(bag, 'signature-input')),
+      asHeaderValue(headerValues(bag, 'signature-agent')),
+    );
+    parsed.labels = set.members.map((member) => member.label ?? '').filter((label) => label.length > 0);
+    parsed.signatureCount = set.members.length;
     if (!helper.present) return parsed;
     parsed.present = true;
     parsed.label = helper.label ?? '';
@@ -361,11 +583,15 @@ export function parseWbaHeaders(headers: WbaHeaders): WbaParsed {
     parsed.created = typeof helper.params.created === 'number' ? helper.params.created : null;
     parsed.expires = typeof helper.params.expires === 'number' ? helper.params.expires : null;
     parsed.covered = [...helper.covered];
+    parsed.coveredIdentifiers = [...(helper.coveredRaw ?? [])];
     parsed.rawSignatureInput = helper.rawInputValue ?? '';
     parsed.signatureBytes = helper.signatureBytes;
     parsed.agentHost = hostFromAgentUrl(helper.agentUrl);
     parsed.agentOrigin = helper.agentUrl ? new URL(helper.agentUrl).origin : null;
+    parsed.agentUri = helper.agentUrl;
+    parsed.canonicalAgentUri = canonicalizeAgentUri(helper.agentUrl);
     parsed.agentComponentValue = helper.agentComponentValue;
+    parsed.agentForm = helper.agentForm;
   } catch {
     /* projection is best-effort; malformed input stays empty */
   }
@@ -379,13 +605,15 @@ export async function computeJwkThumbprint(jwk: { crv: string; kty: string; x: s
 
 /**
  * Build the RFC 9421 signature base for the covered components we can synthesize. The helper
- * emits the byte-exact RS4 layout with NO trailing LF and the raw Signature-Input member value.
+ * emits the byte-exact RS4 layout with NO trailing LF, preserving `signature-agent;key="label"`
+ * identifiers verbatim. NOTE: verification uses the helper directly, never this projection.
  */
 export function buildSignatureBase(parsed: WbaParsed, authority: string): string | null {
   if (!parsed || !parsed.rawSignatureInput || parsed.covered.length === 0) return null;
   const helperInput = {
     rawInputValue: parsed.rawSignatureInput,
     covered: parsed.covered,
+    coveredRaw: parsed.coveredIdentifiers,
   } as ParsedWebBotAuth;
   const components: Record<string, string> = { '@authority': authority };
   if (parsed.covered.includes('signature-agent')) {
@@ -399,15 +627,21 @@ export function buildSignatureBase(parsed: WbaParsed, authority: string): string
 /* -------------------------------------------------------------------------- */
 
 function mapStatus(outcome: WebBotAuthOutcome): { status: WbaStatus; reason: string; neutral: boolean } {
+  // `reason` exists on NEUTRAL / INVALID only; VALID carries no reason field.
+  const reason = 'reason' in outcome ? outcome.reason : '';
+  if (outcome.kind === 'NEUTRAL' && reason === 'key_not_in_snapshot') {
+    return { status: 'key_not_in_snapshot', reason, neutral: true };
+  }
   if (outcome.kind === 'VALID') {
     return { status: 'verified', reason: 'signed-agent', neutral: false };
   }
-  const reason = outcome.reason;
   if (outcome.kind === 'NEUTRAL') {
     if (reason === 'no_signature') return { status: 'absent', reason, neutral: true };
     return { status: 'unavailable', reason, neutral: true };
   }
-  if (/(^|_)(expired|outside_validity_window|invalid_created|invalid_expires)$/.test(reason)) {
+  if (
+    /(^|_)(expired|created_in_future|window_too_long|outside_validity_window|invalid_created|invalid_expires)$/.test(reason)
+  ) {
     return { status: 'expired', reason, neutral: false };
   }
   if (/unsupported_alg|invalid_tag/.test(reason)) {
@@ -423,6 +657,7 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
   const headers = options.headers ?? {};
   const authority = resolveAuthority(options, headers);
   const evidence: string[] = [];
+  let nonce = '';
 
   const finish = (status: WbaStatus, extra?: Partial<WbaVerification>): WbaVerification => ({
     status,
@@ -439,6 +674,11 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
     category: null,
     outcome: null,
     directoryUrl: null,
+    canonicalAgentUri: null,
+    trustScope: null,
+    agentUri: null,
+    matchedLabel: null,
+    signatureCount: 0,
     ...extra,
     evidence: [...evidence, ...(extra?.evidence ?? [])],
   });
@@ -448,141 +688,235 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
     const rawInput = asHeaderValue(headerValues(headers, 'signature-input'));
     const rawAgent = asHeaderValue(headerValues(headers, 'signature-agent'));
 
-    const parsed = parseSignatureHeaders(rawSignature, rawInput, rawAgent);
-    const nonce = signatureNonce(headers, authority);
+    nonce = signatureNonce(headers, authority);
     const cached = cachedResult(nonce, nowMs);
     if (cached) return cached;
 
-    if (!parsed.present) {
-      return finish('absent', {
+    const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
+    if (!set.present) {
+      const result = finish('absent', {
         reason: 'no_signature',
         outcome: 'NEUTRAL',
         evidence: ['wba.absent'],
       });
+      rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+      return result;
     }
-    if (parsed.error || !parsed.agentUrl || !parsed.signatureBytes) {
-      const reason = parsed.error ?? 'invalid_signature';
-      return finish('invalid', {
-        reason,
+    if (set.error) {
+      const result = finish('invalid', {
+        reason: set.error,
         outcome: 'INVALID',
-        keyId: parsed.params.keyid ?? null,
-        evidence: [`wba.parse:${reason}`],
+        evidence: [`wba.parse:${set.error}`],
       });
+      rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+      return result;
     }
 
-    /* Trust boundary: only an allowlisted, first-party Signature-Agent host is ever fetched. */
     const trust = options.trust ?? WBA_TRUSTED_SIGNERS;
-    const agentHost = hostFromAgentUrl(parsed.agentUrl);
-    const signer = agentHost ? trust.find((candidate) => matchesTrustAnchor(candidate, agentHost)) : undefined;
-    if (!signer) {
-      return finish('unknown_signer', {
-        reason: 'unknown_signer',
-        outcome: 'INVALID',
-        signerHost: agentHost,
-        keyId: parsed.params.keyid ?? null,
-        evidence: ['wba.signer:unknown'],
-      });
-    }
-
     const subtle = options.subtle ?? (globalThis.crypto && globalThis.crypto.subtle);
-    if (!subtle || typeof (subtle as unknown as SubtleLike).verify !== 'function') {
-      return finish('unavailable', {
-        reason: 'crypto_unavailable',
-        outcome: 'NEUTRAL',
-        signerHost: agentHost,
-        keyId: parsed.params.keyid ?? null,
-        evidence: ['wba.crypto:unavailable'],
-      });
-    }
-    if (!authority) {
-      return finish('invalid', {
-        reason: 'invalid_authority',
-        outcome: 'INVALID',
-        signerHost: agentHost,
-        evidence: ['wba.authority:missing'],
-      });
-    }
+    const hasCrypto = Boolean(subtle && typeof (subtle as unknown as SubtleLike).verify === 'function');
 
-    const baseIdentity: Partial<WbaVerification> = {
-      operator: signer.operator,
-      agentId: signer.agentId,
-      signerHost: agentHost,
-      keyId: parsed.params.keyid ?? null,
-      category: signer.category ?? null,
-    };
+    // Collect inconclusive outcomes across all labels; a single verified label wins.
+    let unknownResult: WbaVerification | null = null;
+    let snapshotMissResult: WbaVerification | null = null;
+    let failedResult: WbaVerification | null = null;
 
-    const outcome = await verifyWebBotAuthRequest({
-      rawSignature,
-      rawInput,
-      rawAgent,
-      authority,
-      nowMs,
-      subtle: subtle as unknown as SubtleLike,
-      fetch: toFetchLike(options.fetchDirectory),
-      cache: options.directoryCache ?? new Map<unknown, unknown>() as DirectoryCache,
-    });
-
-    const mapped = mapStatus(outcome);
-    const baseEvidence = [
-      ...(parsed.params.tag ? [`wba.tag:${parsed.params.tag}`] : []),
-      `wba.coverage:${parsed.covered.join('+')}`,
-      `wba.keyid:${parsed.params.keyid ?? 'none'}`,
-    ];
-
-    if (mapped.status === 'verified' && outcome.kind === 'VALID') {
-      // Pinned anchors stay pinned. The helper matches `keyid` by RFC 8037 thumbprint, so a
-      // verified keyid is the pinned key iff it equals a pinned key id or a pinned thumbprint.
-      let keySource: WbaVerification['keySource'] = 'directory';
-      if (signer.requirePinnedKey) {
-        const pinned = new Set<string>(signer.pinnedKeyIds ?? []);
-        for (const x of signer.pinnedKeyX ?? []) {
-          try {
-            pinned.add(await jwkThumbprint(x, subtle as unknown as SubtleLike));
-          } catch {
-            /* a bad pinned value simply cannot match */
-          }
-        }
-        if (!parsed.params.keyid || !pinned.has(parsed.params.keyid)) {
-          const failed = finish('unknown_signer', {
-            ...baseIdentity,
-            reason: 'wba.pinned:fail',
-            outcome: 'INVALID',
-            evidence: [...baseEvidence, 'wba.pinned:fail'],
-          });
-          rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
-          return failed;
-        }
-        keySource = 'pinned';
+    for (const member of set.members) {
+      const keyId = member.params.keyid ?? null;
+      const matchedLabel = member.label ?? null;
+      if (member.error || !member.agentUrl || !member.signatureBytes) {
+        const reason = member.error ?? 'invalid_signature';
+        failedResult = finish('invalid', {
+          reason,
+          outcome: 'INVALID',
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          evidence: [`wba.parse:${reason}`],
+        });
+        continue;
       }
 
-      const verified: WbaVerification = finish('verified', {
-        ...baseIdentity,
-        keySource,
-        reason: 'signed-agent',
-        identity: 'signed',
-        verification_method: 'rfc9421',
-        outcome: 'VALID',
-        directoryUrl: outcome.directoryUrl ?? directoryUrlFor(parsed.agentUrl as string),
-        evidence: [...baseEvidence, `wba.verified:${agentHost}`],
+      const canonical = canonicalizeAgentUri(member.agentUrl);
+      const agentHost = hostFromAgentUrl(member.agentUrl);
+      if (!canonical) {
+        failedResult = finish('invalid', {
+          reason: 'invalid_signature_agent_url',
+          outcome: 'INVALID',
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          agentUri: member.agentUrl,
+          evidence: ['wba.agent:invalid_url'],
+        });
+        continue;
+      }
+
+      /* Trust boundary: only an allowlisted, first-party JWK Set URI is ever fetched. */
+      const signer = findSigner(trust, canonical);
+      if (!signer) {
+        unknownResult = finish('unknown_signer', {
+          reason: 'unknown_signer',
+          outcome: 'INVALID',
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          agentUri: member.agentUrl,
+          canonicalAgentUri: canonical,
+          evidence: ['wba.signer:unknown'],
+        });
+        continue;
+      }
+
+      if (!hasCrypto) {
+        failedResult = finish('unavailable', {
+          reason: 'crypto_unavailable',
+          outcome: 'NEUTRAL',
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          canonicalAgentUri: canonical,
+          agentUri: member.agentUrl,
+          evidence: ['wba.crypto:unavailable'],
+        });
+        continue;
+      }
+      if (!authority) {
+        failedResult = finish('invalid', {
+          reason: 'invalid_authority',
+          outcome: 'INVALID',
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          canonicalAgentUri: canonical,
+          agentUri: member.agentUrl,
+          evidence: ['wba.authority:missing'],
+        });
+        continue;
+      }
+
+      const snapshot = snapshotKeysFor(signer);
+      const scope = signerScope(signer);
+      const baseIdentity: Partial<WbaVerification> = {
+        operator: signer.operator,
+        agentId: signer.agentId,
+        signerHost: agentHost,
+        keyId,
+        category: signer.category ?? null,
+        canonicalAgentUri: canonical,
+        trustScope: scope,
+        agentUri: member.agentUrl,
+        matchedLabel,
+        signatureCount: set.members.length,
+      };
+
+      const outcome = await verifyWebBotAuthRequest({
+        rawSignature,
+        rawInput,
+        rawAgent,
+        authority,
+        nowMs,
+        subtle: subtle as unknown as SubtleLike,
+        memberLabel: member.label ?? undefined,
+        keyScope: canonical,
+        // A snapshot-backed signer is verified offline; NEVER pass a fetcher to it.
+        snapshotKeys: snapshot.present ? snapshot.keys : undefined,
+        fetch: toFetchLike(options.fetchDirectory),
+        cache: options.directoryCache ?? new Map<unknown, unknown>() as DirectoryCache,
       });
-      const expiresMs = typeof parsed.params.expires === 'number' ? parsed.params.expires * 1000 : nowMs + NONCE_TTL_UNVERIFIED_MS;
-      rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
-      return verified;
+
+      const mapped = mapStatus(outcome);
+      const baseEvidence = [
+        ...(member.params.tag ? [`wba.tag:${member.params.tag}`] : []),
+        `wba.coverage:${member.covered.join('+')}`,
+        `wba.keyid:${member.params.keyid ?? 'none'}`,
+        `wba.scope:${scope}`,
+        ...(snapshot.present ? ['wba.snapshot:used'] : []),
+      ];
+
+      if (mapped.status === 'key_not_in_snapshot') {
+        snapshotMissResult = finish('key_not_in_snapshot', {
+          ...baseIdentity,
+          reason: 'key_not_in_snapshot',
+          outcome: 'NEUTRAL',
+          directoryUrl: canonical,
+          evidence: [...baseEvidence, 'wba.snapshot:key_missing'],
+        });
+        continue;
+      }
+
+      if (mapped.status === 'verified' && outcome.kind === 'VALID') {
+        // Pinned anchors stay pinned. The helper matches `keyid` by RFC 8037 thumbprint or
+        // jwk.kid, both scoped to this canonical agent URI.
+        let keySource: WbaVerification['keySource'] = snapshot.present ? 'pinned' : 'directory';
+        if (signer.requirePinnedKey) {
+          const pinned = new Set<string>(signer.pinnedKeyIds ?? []);
+          for (const x of signer.pinnedKeyX ?? []) {
+            try {
+              pinned.add(await jwkThumbprint(x, subtle as unknown as SubtleLike));
+            } catch {
+              /* a bad pinned value simply cannot match */
+            }
+          }
+          if (!member.params.keyid || !pinned.has(member.params.keyid)) {
+            const failed = finish('unknown_signer', {
+              ...baseIdentity,
+              reason: 'wba.pinned:fail',
+              outcome: 'INVALID',
+              evidence: [...baseEvidence, 'wba.pinned:fail'],
+            });
+            rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
+            return failed;
+          }
+          keySource = 'pinned';
+        }
+
+        const verified: WbaVerification = finish('verified', {
+          ...baseIdentity,
+          keySource,
+          reason: 'signed-agent',
+          identity: 'signed',
+          verification_method: 'rfc9421',
+          outcome: 'VALID',
+          directoryUrl: snapshot.present ? canonical : (outcome.directoryUrl ?? directoryUrlFor(member.agentUrl)),
+          evidence: [...baseEvidence, `wba.verified:${agentHost}`],
+        });
+        const expiresMs = typeof member.params.expires === 'number'
+          ? member.params.expires * 1000
+          : nowMs + NONCE_TTL_UNVERIFIED_MS;
+        rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
+        return verified;
+      }
+
+      failedResult = finish(mapped.status, {
+        ...baseIdentity,
+        reason: mapped.reason,
+        outcome: outcome.kind,
+        evidence: [...baseEvidence, `wba.${outcome.kind.toLowerCase()}:${mapped.reason}`],
+      });
     }
 
-    const failed = finish(mapped.status, {
-      ...baseIdentity,
-      reason: mapped.reason,
-      outcome: outcome.kind,
-      evidence: [...baseEvidence, `wba.${outcome.kind.toLowerCase()}:${mapped.reason}`],
+    // Fail-open ordering: a trusted snapshot miss is inconclusive, then an unlisted signer,
+    // then the most concrete failure from an allowlisted signer.
+    const result = snapshotMissResult ?? unknownResult ?? failedResult ?? finish('unavailable', {
+      reason: 'unavailable',
+      outcome: 'NEUTRAL',
+      signatureCount: set.members.length,
+      evidence: ['wba.unavailable'],
     });
-    rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
-    return failed;
+    rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+    return result;
   } catch {
-    return finish('invalid', {
+    const result = finish('invalid', {
       reason: 'wba.error',
       outcome: 'INVALID',
       evidence: ['wba.error'],
     });
+    if (nonce) rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+    return result;
   }
 }

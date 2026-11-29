@@ -524,6 +524,7 @@ const blankUnverified = {
   asnNetwork: '',
   netFlags: null,
   netFlagsSources: '',
+  verifiedBotCategory: '',
   isTorNetwork: false,
   trusted: false,
   source: 'unverified',
