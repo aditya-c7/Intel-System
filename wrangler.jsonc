@@ -15,22 +15,20 @@
     // Selective Worker-first routing (array form, supported by Wrangler >= 4.20 and verified
     // against the 4.161.0 pinned in scripts/test-worker.mjs). `/*` is a deep glob: Wrangler
     // confirms it already matches `/`, so a separate `/` rule is rejected as redundant.
-    // It keeps the Worker ahead of the asset layer for `/`, every API route (/api/* included)
-    // and every document / SPA deep link, so SSR bot-verdict injection stays intact:
-    // intel:verdict / intel:bot-type meta tags, the #intel-initial-verdict JSON script,
-    // X-Intel-Bot-* headers and the 60s WBA intel_wba cookie. With single-page-application
-    // not-found handling, narrowing the positive patterns to literal documents would let the
-    // asset layer serve index.html for deep links before the Worker ever ran.
-    // Negative patterns take precedence: immutable hashed assets and crawler / LLM metadata
-    // files are served verbatim by the asset layer (their own caching wins) and no longer cost a
-    // Worker invocation. worker/index.js keeps its matching pass-through branches as a fallback.
+    // The Worker stays ahead of the asset layer for `/`, every API route (/api/* included),
+    // every document / SPA deep link, AND the four crawler / LLM metadata files:
+    // - SSR bot-verdict injection stays intact: intel:verdict / intel:bot-type meta tags,
+    //   the #intel-initial-verdict JSON script, X-Intel-Bot-* headers and the 60s WBA cookie.
+    //   With single-page-application not-found handling, narrowing the positives to literal
+    //   documents would let the asset layer serve index.html for deep links before the Worker.
+    // - robots.txt / llms.txt / agents.md / sitemap.xml now go through the Worker so it can
+    //   force 200 plus exact charset-bearing Content-Type and Cache-Control: public, max-age=3600.
+    //   Cloudflare does NOT apply `_headers` rules to Worker-generated responses, so the Worker
+    //   branch is the authority; public/_headers mirrors the same values as a zero-CPU fallback
+    //   for asset-only deployments / previews. Only immutable hashed assets bypass the Worker.
     "run_worker_first": [
       "/*",
-      "!/assets/*",
-      "!/robots.txt",
-      "!/llms.txt",
-      "!/agents.md",
-      "!/sitemap.xml"
+      "!/assets/*"
     ]
   },
   "durable_objects": {

@@ -4,7 +4,9 @@
  *
  * Exercises the four server-side "Smart Signals" engines — bot / automation, Tor &
  * network reputation, mobile emulator / VM detection and the sealed request envelope —
- * through the real `POST /api/visitor/identify` endpoint of a running dev server.
+ * through the real `POST /api/visitor/identify` endpoint of a running dev server. It also
+ * verifies the agent-reachability surface (discovery files, the Markdown representation and
+ * the no-JS / structured-data metadata on the HTML document) with plain GETs.
  *
  * It sends nothing but ordinary HTTP requests: every request carries a freshly signed
  * `INTEL_ENVELOPE_V1` envelope (exactly the canonical string the server recomputes), the
@@ -310,6 +312,16 @@ function ssOf(json) {
 function tilesOf(json) {
   const ss = ssOf(json);
   return ss.smartSignals || json?.smartSignals || {};
+}
+
+/** Plain GET against BASE_URL; returns the raw body plus headers for content checks. */
+async function fetchDocument(pathname, headers = {}) {
+  const response = await fetch(`${BASE_URL}${pathname}`, {
+    headers,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const body = await response.text();
+  return { status: response.status, headers: response.headers, body };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -714,6 +726,233 @@ async function caseG() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Agent-reachability documents (static discovery / markdown / HTML)           */
+/* -------------------------------------------------------------------------- */
+
+const DISCOVERY_FILES = [
+  {
+    path: '/robots.txt',
+    contentType: 'text/plain; charset=utf-8',
+    expected: [
+      'Sitemap: https://intel.adityahq.me/sitemap.xml',
+      'GPTBot',
+      'ClaudeBot',
+      'Googlebot',
+    ],
+  },
+  {
+    path: '/llms.txt',
+    contentType: 'text/markdown; charset=utf-8',
+    expected: ['# Intel', '## What it does', '## Key URLs', 'GPTBot', 'ClaudeBot'],
+  },
+  {
+    path: '/agents.md',
+    contentType: 'text/markdown; charset=utf-8',
+    expected: [
+      '# Instructions for visiting agents',
+      '## Identify yourself honestly',
+      '## Enforcement',
+    ],
+  },
+  {
+    path: '/sitemap.xml',
+    contentType: 'application/xml; charset=utf-8',
+    expected: ['<urlset', 'https://intel.adityahq.me/'],
+  },
+];
+
+async function caseL() {
+  const id = 'L';
+  for (const file of DISCOVERY_FILES) {
+    const { status, headers, body } = await fetchDocument(file.path);
+    const contentType = headers.get('content-type');
+    const cacheControl = headers.get('cache-control');
+    caseStatus.get(id).excerpt = {
+      path: file.path,
+      contentType,
+      cacheControl,
+      bodyHead: body.slice(0, 500),
+    };
+    check(id, `GET ${file.path} HTTP 200`, status === 200, '200', status);
+    check(
+      id,
+      `GET ${file.path} Content-Type is ${file.contentType}`,
+      contentType === file.contentType,
+      file.contentType,
+      contentType
+    );
+    check(
+      id,
+      `GET ${file.path} Cache-Control is public, max-age=3600`,
+      cacheControl === 'public, max-age=3600',
+      'public, max-age=3600',
+      cacheControl
+    );
+    for (const needle of file.expected) {
+      check(
+        id,
+        `GET ${file.path} body contains ${needle}`,
+        body.includes(needle),
+        `contains "${needle}"`,
+        body.includes(needle) ? 'found' : `missing in ${body.length}-byte body`
+      );
+    }
+  }
+}
+
+async function caseM() {
+  const id = 'M';
+  // Edge-shaped headers drive the live telemetry markers without any third-party lookup.
+  const { status, headers, body } = await fetchDocument('/', {
+    accept: 'text/markdown',
+    'cf-connecting-ip': '203.0.113.7',
+    'cf-ipcountry': 'US',
+    'cf-asn': 'AS15169',
+  });
+  const contentType = headers.get('content-type');
+  caseStatus.get(id).excerpt = {
+    contentType,
+    status,
+    bodyHead: body.slice(0, 800),
+  };
+  check(id, 'GET / with Accept: text/markdown HTTP 200', status === 200, '200', status);
+  check(
+    id,
+    'markdown Content-Type is text/markdown',
+    /^text\/markdown\b/i.test(String(contentType || '')),
+    'text/markdown',
+    contentType
+  );
+  check(id, 'markdown body opens with the site title', /^#\s*Intel\b/m.test(body), '# Intel heading', body.slice(0, 120));
+  check(id, 'markdown body states the site purpose', /first-party/i.test(body), 'contains "first-party"', body.slice(0, 200));
+  check(
+    id,
+    'markdown body reports the caller IP from the edge header',
+    body.includes('203.0.113.7'),
+    'contains 203.0.113.7',
+    (body.match(/^[-\s]*(?:visitor_ip|Client IP)[^\n]*/im) || ['missing'])[0]
+  );
+  check(
+    id,
+    'markdown body reports ASN telemetry',
+    /\bASN\b/i.test(body),
+    'ASN key',
+    (body.match(/^[-\s]*asn[^\n]*/im) || body.match(/^[-\s]*ASN[^\n]*/im) || ['missing'])[0]
+  );
+  check(
+    id,
+    'markdown body reports country / location telemetry',
+    /\b(country|location)\b/i.test(body),
+    'country or Location key',
+    (body.match(/^[-\s]*(?:country|Location)[^\n]*/im) || ['missing'])[0]
+  );
+  check(
+    id,
+    'markdown body reports the identity / verdict status',
+    /\b(verdict|identity|bot_verdict)\b/i.test(body),
+    'verdict or identity key',
+    (body.match(/^[-\s]*(?:bot_verdict|Verdict|X-Intel-Bot-Identity)[^\n]*/im) || ['missing'])[0]
+  );
+  for (const link of ['/llms.txt', '/agents.md', '/api/visitor/identify']) {
+    check(
+      id,
+      `markdown body links to ${link}`,
+      new RegExp(`\\]\\([^)]*${link.replace(/\//g, '\\/')}\\)`).test(body),
+      `markdown link to ${link}`,
+      body.includes(link) ? 'path present but not a markdown link' : 'missing'
+    );
+  }
+}
+
+async function caseN() {
+  const id = 'N';
+  const { status, headers, body } = await fetchDocument('/', {
+    accept: 'text/html,application/xhtml+xml',
+    'user-agent': UA.windowsChrome,
+  });
+  const linkHeader = headers.get('link');
+  const robotsTag = headers.get('x-robots-tag');
+  const noscript = /<noscript\b[^>]*>([\s\S]*?)<\/noscript>/i.exec(body)?.[1] || '';
+  const ldBlocks = [
+    ...body.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
+  ].map((match) => match[1]);
+  const ldTypes = [];
+  for (const block of ldBlocks) {
+    try {
+      const parsed = JSON.parse(block.replace(/^\s*<!--|-->\s*$/g, ''));
+      if (parsed['@context'] === 'https://schema.org') {
+        ldTypes.push(
+          parsed['@type'] || (Array.isArray(parsed['@graph']) ? parsed['@graph'].length + ' graph nodes' : '')
+        );
+      }
+    } catch {
+      ldTypes.push('invalid JSON-LD');
+    }
+  }
+  caseStatus.get(id).excerpt = {
+    status,
+    contentType: headers.get('content-type'),
+    link: linkHeader,
+    xRobotsTag: robotsTag,
+    noscript: noscript.slice(0, 300),
+    jsonLd: String(ldBlocks[0] || '').slice(0, 300),
+  };
+  check(id, 'GET / HTML HTTP 200', status === 200, '200', status);
+  check(id, 'HTML Link header advertises llms.txt', /llms\.txt/.test(String(linkHeader || '')) && /rel=["']?alternate/i.test(String(linkHeader || '')), 'Link with rel=alternate to /llms.txt', linkHeader);
+  check(id, 'HTML X-Robots-Tag is index, follow', robotsTag === 'index, follow', 'index, follow', robotsTag);
+  check(id, 'HTML contains a <noscript> block', Boolean(noscript), 'non-empty <noscript>', noscript.slice(0, 120));
+  check(id, '<noscript> contains the site summary', /first-party/i.test(noscript), 'contains "first-party"', noscript.slice(0, 200));
+  check(id, '<noscript> contains the live verdict', /verdict/i.test(noscript), 'contains "verdict"', noscript.slice(0, 200));
+  check(id, 'HTML contains a canonical link', /<link\b[^>]*rel=["']canonical["'][^>]*>/i.test(body), 'rel="canonical" link', (body.match(/<link\b[^>]*canonical[^>]*>/i) || ['missing'])[0]);
+  check(id, 'HTML contains OpenGraph tags', /<meta\b[^>]*property=["']og:title["'][^>]*>/i.test(body) && /<meta\b[^>]*property=["']og:description["'][^>]*>/i.test(body), 'og:title and og:description', (body.match(/<meta\b[^>]*property=["']og:[^"']+["'][^>]*>/gi) || ['missing']).slice(0, 4).join(' '));
+  check(id, 'HTML contains application/ld+json JSON-LD', ldBlocks.length > 0, 'application/ld+json script', (body.match(/<script\b[^>]*application\/ld\+json[^>]*>/i) || ['missing'])[0]);
+  check(
+    id,
+    'HTML declares the OpenGraph preview banner',
+    /<meta\b[^>]*property=["']og:image["'][^>]*content=["']https:\/\/intel\.adityahq\.me\/assets\/intel-banner\.png["']/i.test(body),
+    'absolute og:image URL',
+    (body.match(/<meta\b[^>]*og:image["'][^>]*>/i) || ['missing'])[0]
+  );
+  check(
+    id,
+    'HTML declares the Twitter preview banner',
+    /<meta\b[^>]*name=["']twitter:image["'][^>]*content=["']https:\/\/intel\.adityahq\.me\/assets\/intel-banner\.png["']/i.test(body),
+    'absolute twitter:image URL',
+    (body.match(/<meta\b[^>]*twitter:image["'][^>]*>/i) || ['missing'])[0]
+  );
+  check(
+    id,
+    'HTML links the hosted favicon assets',
+    /href=["']\/assets\/intel-icon\.svg["']/i.test(body) && /href=["']\/assets\/intel-icon-192\.png["']/i.test(body),
+    'SVG + PNG icon links',
+    (body.match(/<link\b[^>]*icon[^>]*>/gi) || ['missing']).join(' ')
+  );
+  const faviconAsset = await fetchDocument('/assets/intel-icon.svg');
+  check(
+    id,
+    'favicon SVG is served directly',
+    faviconAsset.status === 200 && /image\/svg\+xml/i.test(String(faviconAsset.headers.get('content-type'))),
+    '200 + image/svg+xml',
+    `${faviconAsset.status} ${faviconAsset.headers.get('content-type')}`
+  );
+  const bannerAsset = await fetchDocument('/assets/intel-banner.png');
+  check(
+    id,
+    'preview banner PNG is served directly',
+    bannerAsset.status === 200 && /image\/png/i.test(String(bannerAsset.headers.get('content-type'))),
+    '200 + image/png',
+    `${bannerAsset.status} ${bannerAsset.headers.get('content-type')}`
+  );
+  check(
+    id,
+    'JSON-LD parses with the schema.org context',
+    ldTypes.some((type) => type && type !== 'invalid JSON-LD'),
+    'a valid schema.org JSON-LD block',
+    ldTypes.join(', ') || 'none'
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* Runner                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -786,6 +1025,9 @@ async function main() {
     { id: 'K', title: 'Header / body contradiction (envelope Windows, header Linux)', run: caseK },
     { id: 'F', title: 'Tampered payload (body hardwareId altered after signing)', run: caseF },
     { id: 'G', title: 'Replay (identical signed request sent twice)', run: caseG },
+    { id: 'L', title: 'Agent discovery files (robots / llms / agents / sitemap)', run: caseL },
+    { id: 'M', title: 'Markdown document with live edge telemetry (Accept: text/markdown)', run: caseM },
+    { id: 'N', title: 'HTML document AEO metadata (noscript / canonical / OG / JSON-LD)', run: caseN },
   ];
 
   for (const { id: caseId, title, run } of cases) {

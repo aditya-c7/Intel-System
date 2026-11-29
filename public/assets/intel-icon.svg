@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Intel System">
+  <rect width="512" height="512" rx="112" fill="#2563EB"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round">
+    <path d="M 393.89 371.70 A 180 180 0 1 1 393.89 140.30"/>
+    <path d="M 355.59 339.56 A 130 130 0 1 1 355.59 172.44"/>
+    <path d="M 317.28 307.42 A 80 80 0 1 1 317.28 204.58"/>
+  </g>
+  <circle cx="256" cy="256" r="14" fill="#FFFFFF"/>
+  <line x1="256" y1="256" x2="400" y2="256" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round"/>
+</svg>
