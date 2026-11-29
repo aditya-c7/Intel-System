@@ -1155,19 +1155,21 @@ function verdictName(display, agent, identity, pill) {
   return [caption, label, provider].filter(Boolean).join(' · ');
 }
 
-/** Mirrors the registry's proof-tier → identity mapping so the badge matches its display. */
-function identityFromAgent(info) {
-  switch (info.minProofForVerified) {
-    case 'cidr':
-    case 'fcrdns':
-    case 'allowlist':
-      return 'verified';
-    case 'rfc9421':
-    case 'signed_agent':
-      return 'signed';
-    default:
-      return 'unknown';
-  }
+/**
+ * Actual edge proof only. A registry entry's `minProofForVerified` describes what proof WOULD
+ * be required; it is never evidence that the proof was supplied. Real Cloudflare Bot Management
+ * verification and a verified RFC 9421 signature are the only positive edge proofs here.
+ */
+const FAILED_EDGE_WBA_STATUSES = new Set([
+  'invalid', 'spoofed', 'forged', 'tampered', 'unknown_signer',
+  'expired', 'unsupported', 'bad_signature', 'signature_invalid',
+]);
+function identityFromEdgeProof(proof) {
+  const status = typeof proof.signatureStatus === 'string' ? proof.signatureStatus.toLowerCase() : '';
+  if (FAILED_EDGE_WBA_STATUSES.has(status)) return 'spoofed';
+  if (proof.signedAgent) return 'signed';
+  if (proof.verifiedBot) return 'verified';
+  return 'unknown';
 }
 
 /** The one edge verdict producer: raw UA, optional Cloudflare Bot Management and Web Bot Auth. */
@@ -1218,11 +1220,9 @@ async function computeEdgeVerdict(request) {
   );
   const evidence = verification.evidence ?? null;
 
-  // The registry's proof tier supplies the registry-consistent badge (Verified/Signed);
-  // a real Cloudflare Bot Management / Web Bot Auth signal can only strengthen it.
-  let identity = identityFromAgent(info);
-  if (verifiedBot) identity = 'verified';
-  else if (signedAgent) identity = 'signed';
+  // Only real edge proof can establish identity. A UA match or registry `minProofForVerified`
+  // never does: that field is a requirement, not evidence it was satisfied.
+  const identity = identityFromEdgeProof({ verifiedBot, signedAgent, signatureStatus });
 
   let display = null;
   try {
