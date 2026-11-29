@@ -903,8 +903,10 @@ async function fetchDirectoryKey(
 
   const { signal, cancel } = timeoutSignal(opts.timeoutMs);
   try {
-    const fetcher = opts.fetch ?? (globalThis as { fetch?: FetchLike }).fetch;
-    if (typeof fetcher !== 'function') throw new Error('fetch_unavailable');
+    // No ambient fetch fallback: WBA verification is zero-runtime-fetch by contract.
+    // A caller that wants directory refresh must inject an explicitly allowed fetcher.
+    const fetcher = opts.fetch;
+    if (typeof fetcher !== 'function') throw new Error('fetch_disabled');
     const response = await fetcher(url, { redirect: 'error', signal });
     if (!response || response.ok === false || (typeof response.status === 'number' && response.status >= 400)) {
       throw new Error('directory_fetch_failed');

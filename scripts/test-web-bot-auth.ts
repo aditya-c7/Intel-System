@@ -906,6 +906,12 @@ async function run(): Promise<void> {
     const writeAt = source.indexOf('writeFile(OUTPUT_FILE');
     assert.ok(guardAt > 0 && writeAt > guardAt, 'the 0-signer guard must return before writeFile');
   });
+
+  await check('J6', 'WBA verification has no ambient/global fetch fallback', () => {
+    const source = readFileSync(new URL('../src/lib/webBotAuth.ts', import.meta.url), 'utf8');
+    assert.ok(source.includes('const fetcher = opts.fetch;'));
+    assert.ok(!source.includes('opts.fetch ?? (globalThis'));
+  });
 }
 
 /* -------------------------------------------------------------------------- */

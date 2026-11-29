@@ -15068,8 +15068,8 @@ async function fetchDirectoryKey(url, keyid, opts) {
   }
   const { signal, cancel } = timeoutSignal(opts.timeoutMs);
   try {
-    const fetcher = opts.fetch ?? globalThis.fetch;
-    if (typeof fetcher !== "function") throw new Error("fetch_unavailable");
+    const fetcher = opts.fetch;
+    if (typeof fetcher !== "function") throw new Error("fetch_disabled");
     const response = await fetcher(url, { redirect: "error", signal });
     if (!response || response.ok === false || typeof response.status === "number" && response.status >= 400) {
       throw new Error("directory_fetch_failed");
