@@ -54,6 +54,8 @@ import { detectAiBotFromServerSignals } from './src/lib/aiBotDirectory';
 import {
   classifyReasonId,
   composeBotVerdict,
+  isFailedWbaProof,
+  mapVerifiedBotCategory,
   stealthReasonId,
   type BotVerifierStealth,
 } from './src/server/agents/botVerifier';
@@ -8779,6 +8781,10 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // evidence only: they are never promoted into location flags, ASN claims, Tor verdicts,
     // timezone hints, geo-parity fields or requestContext.edgeNetworkFlags.netFlags.
     const edgeTrusted = edgeGeo.trusted === true;
+    // Four-tier identity proof: TIER cf_edge_verified may only come from the MAC-sealed edge
+    // envelope. `readEdgeGeoHeaders` blanks `verifiedBotCategory` for unsigned / forged /
+    // hint envelopes; the explicit `edgeTrusted` gate is defence in depth.
+    const verifiedBotCategory = edgeTrusted ? edgeGeo.verifiedBotCategory : '';
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(extractedIp, isPublic, { edge: edgeGeo }),
       edgeGeo
@@ -10616,22 +10622,49 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // Named AI agents need RFC 9421 / signed-agent / allowlist proof; ASN alone never qualifies.
     const agentProofMethod = resolveAgentProofMethod(rawRequestHeaders);
     // Verified-agent ledger precedence (approved correction 3): the automation family of the
-    // graded ledger must be EXEMPT whenever a WBA verification actually succeeded — not only
-    // when the registry attribution fired. Automation is expected for a verified agent and can
-    // never disqualify one, so a cryptographically verified RFC 9421 signature (or its
-    // Worker-signed page-attestation equivalent) zeroes the family even when `aiAgent` stayed
-    // undetected (an agent the registry does not list, a CIDR/FCrDNS miss). `effectiveWba` is
-    // only ever a VERIFIED result (requestWba.verified or a HMAC-bound page attestation), so
+    // graded ledger must be EXEMPT whenever an identity proof of one of the STRONG tiers
+    // succeeded — not only when the registry attribution fired. Automation is expected for a
+    // verified agent and can never disqualify one, so a cryptographically verified RFC 9421
+    // signature (or its Worker-signed page-attestation equivalent), an exact official operator
+    // CIDR match, or a MAC-sealed Cloudflare verified-bot category zeroes the family even when
+    // `aiAgent` stayed undetected. `effectiveWba` is only ever a VERIFIED result, so
     // `verified === true` is exactly "WBA verification succeeded". The old `agentProofMethod`
-    // arm is header-PRESENCE-based and stays gated on `aiAgent?.detected` so a bare unsigned
+    // arm stays header-PRESENCE-based and gated on `aiAgent?.detected` so a bare unsigned
     // Signature header can never mint the exemption on its own.
+    //
+    // Four-tier identity proof inputs (kept DISTINCT — never collapsed into
+    // `ipInKnownBotCidr`): crypto_wba_signed > official_ip_feed > cf_edge_verified >
+    // declared_ua_claim. WBA proof status is read from the RAW verification result so an INVALID
+    // / FORGED signature is visible even when `effectiveWba` fell back to a page attestation.
     const wbaVerificationSucceeded = effectiveWba?.verified === true;
+    const wbaProofStatus: string | undefined =
+      requestWba?.status ?? effectiveWba?.status ?? undefined;
+    const wbaProofFailed = isFailedWbaProof(wbaProofStatus);
+    // official_ip_feed is a genuine feed match on the connecting IP, NOT `aiAgent.verified`
+    // (that flag also covers signatures and FCrDNS). A signed agent without a feed match does
+    // not mint this rung; the crypto rung above already owns it.
+    const officialIpFeedVerified = Boolean(
+      aiAgent?.verified === true &&
+        aiAgent?.agentId !== 'impostor-spoof' &&
+        AI_BOT_CIDR_SOURCES.some((source) => matchesAiPrefixTable(location.publicIp, [source.id]))
+    );
+    // cf_edge_verified is only accepted from the sealed envelope AND only when no WBA signature
+    // failed. Same fail-closed gate applies to the official feed tier.
+    const officialFeedProof = officialIpFeedVerified && !wbaProofFailed;
+    const edgeVerifiedProof =
+      mapVerifiedBotCategory(verifiedBotCategory) !== null && !wbaProofFailed;
+    // Exemption is authoritative only when no failed/forged WBA signature taints the request.
+    // With the family exempt no automation line is billed, so sum(applied_points) still equals
+    // score_0_100 and the automation family stays exactly zero.
     const rfc9421SignedAgent = Boolean(
-      (aiAgent?.detected &&
-        (agentProofMethod === 'rfc9421' ||
-          agentProofMethod === 'signed_agent' ||
-          (aiAgent as { executionMode?: string }).executionMode === 'RFC 9421 Signed Agent')) ||
-        wbaVerificationSucceeded
+      !wbaProofFailed &&
+        ((aiAgent?.detected &&
+          (agentProofMethod === 'rfc9421' ||
+            agentProofMethod === 'signed_agent' ||
+            (aiAgent as { executionMode?: string }).executionMode === 'RFC 9421 Signed Agent')) ||
+          wbaVerificationSucceeded ||
+          officialFeedProof ||
+          edgeVerifiedProof)
     );
 
     /* -------------------------------------------------------------------------- */
@@ -10678,6 +10711,16 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       userAgent: fullRequestUserAgent,
       webBotAuth: effectiveWba,
       ipInKnownBotCidr: Boolean(aiAgent?.verified),
+      // Distinct four-tier proof inputs. `ipInKnownBotCidr` above deliberately stays the legacy
+      // attribution flag — it is NOT the official feed proof. The verifier applies the strict
+      // precedence crypto_wba_signed > official_ip_feed > cf_edge_verified > declared_ua_claim
+      // and fails closed on a failed/forged WBA signature before any good rung.
+      wbaProofStatus,
+      officialIpFeedVerified,
+      // Sealed `request.cf.verifiedBotCategory`, parsed ONLY from the MAC-verified edge envelope.
+      verifiedBotCategory,
+      // UA claim is the weakest tier: a named crawler token without proof is a spoof, never good.
+      declaredUaClaim: claimedVerifiedBotUa,
       // A command-line automation tool persona (curl/wget/python-requests/...) announced by
       // a DOM-bearing client is a UA that "looks like a bot" even though it impersonates no
       // crawler: the shared normalizer flags it and the client probe emits the hard
@@ -10707,23 +10750,34 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       // Weight-0 protocol-inspection axis only; never a bad-bot verdict.
       activeCdpInspection: activeCdpInspectionActive,
     });
+    // FAIL CLOSED — a presented-but-failed / forged WBA signature is authoritative spoof
+    // evidence. It is checked here in addition to the verifier's rung F so neither a later
+    // good branch nor a feed / edge proof can override it anywhere in this handler.
     const verifierSpoofed =
+      wbaProofFailed ||
       botVerifierVerdict.reason === 'spoofed-impersonation' ||
       botVerifierVerdict.identity === 'spoofed';
     // P0-5 — consume the shared verifier's composition. A signed / verified good agent is
     // authoritative and outranks hard client automation artifacts: publish bot:'good',
     // identity:'signed' and NO stealth/automation bot type BEFORE the hard-automation branch.
+    // The STRONG feed / sealed-edge tiers are included via `verdict === 'good'` so they keep the
+    // same good parity; a failed WBA signature above vetoes all of them.
     // `cdc_*` protocol inspection is passed to the verifier as a weight-0 axis only, so it can
     // never contribute a stealth reason here.
     const verifierSignedGood =
+      !wbaProofFailed &&
       !verifierSpoofed &&
-      (botVerifierVerdict.reason === 'signed-agent' ||
+      (botVerifierVerdict.verdict === 'good' ||
+        botVerifierVerdict.reason === 'signed-agent' ||
         botVerifierVerdict.reason === 'verified-agent' ||
         botVerifierVerdict.identity === 'signed' ||
         botVerifierVerdict.identity === 'verified');
+    // Last-word spoof override: an invalid/forged WBA proof always wins, even if the verifier
+    // somehow produced a good result from a weaker tier.
     const spoofedVerifiedBotClaim =
-      !verifierSignedGood &&
-      ((claimedVerifiedBotUa && !signedGoodBot && !aiAgent?.verified) || verifierSpoofed);
+      wbaProofFailed ||
+      (!verifierSignedGood &&
+        ((claimedVerifiedBotUa && !signedGoodBot && !aiAgent?.verified) || verifierSpoofed));
     // Stealth escalation (the decisive fix's consumer). When the verifier composed a
     // bad/automated-runtime verdict from a non-empty hard stealth tier, that verdict owns the
     // hard-automation path below: hardAutomationSignals feeds the ledger's automation family

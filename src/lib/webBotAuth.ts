@@ -9,6 +9,13 @@
  *
  * Signature base (RS4): ASCII lines `"component": value\n`, final
  * `"@signature-params": <raw Signature-Input member value with label stripped>`, no trailing LF.
+ *
+ * Protocol-01 notes:
+ * - Every Signature-Agent value is a DIRECT JWK Set URI. There is no separate directory type.
+ * - Multiple Signature-Input labels are iterated; each one is independently parsed, policy-checked
+ *   and verified. `memberLabel` narrows the iteration from the facade (which owns trust anchors).
+ * - A key is always scoped to a canonical agent URI (`keyScope`); a key learned from one agent URI
+ *   can never verify a request attributed to another.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -30,16 +37,25 @@ export interface ParsedWebBotAuth {
   label: string | null;
   /** Raw Signature-Input dictionary member value, with `label=` stripped. */
   rawInputValue: string | null;
-  /** Ordered, lowercased covered component identifiers. */
+  /** Ordered, lowercased covered component identifiers (parameters stripped). */
   covered: string[];
+  /** Raw identifiers aligned with `covered`, e.g. `"signature-agent";key="sig1"`. */
+  coveredRaw?: string[];
   params: SignatureParams;
   signatureBytes: Uint8Array | null;
-  /** Validated HTTPS Signature-Agent URL. */
+  /** Validated HTTPS Signature-Agent / JWK Set URI. */
   agentUrl: string | null;
   /** Exact serialized value to place in the `signature-agent` base line. */
   agentComponentValue: string | null;
   agentForm: 'legacy' | 'dictionary' | null;
   /** Structural parse error; null when parsing succeeded. */
+  error: string | null;
+}
+
+/** Result of parsing all Signature-Input labels in one request. */
+export interface ParsedSignatureSet {
+  present: boolean;
+  members: ParsedWebBotAuth[];
   error: string | null;
 }
 
@@ -59,20 +75,26 @@ export type VerificationState =
       keyid: string;
       agentUrl: string;
       directoryUrl: string;
-      keySource: 'directory' | 'cache';
+      keySource: 'directory' | 'cache' | 'snapshot';
       verifiedAtMs: number;
     };
 
 export type WebBotAuthOutcome =
   | { kind: 'NEUTRAL'; reason: string }
-  | { kind: 'VALID'; keyid: string; agentUrl: string; directoryUrl: string; keySource: 'directory' | 'cache'; verifiedAtMs: number }
+  | { kind: 'VALID'; keyid: string; agentUrl: string; directoryUrl: string; keySource: 'directory' | 'cache' | 'snapshot'; verifiedAtMs: number }
   | { kind: 'INVALID'; reason: string };
 
+/** Ed25519 JWK. `kid` is an optional alias; `nbf`/`exp` are seconds since the epoch. */
 export interface Jwk {
   kty: 'OKP';
   crv: 'Ed25519';
   x: string;
+  kid?: string;
+  nbf?: number;
+  exp?: number;
 }
+
+export type JwkSnapshot = Jwk;
 
 export interface CacheEntry {
   kind: 'keys' | 'negative';
@@ -123,6 +145,15 @@ export interface VerifyWebBotAuthOptions {
   timeoutMs?: number;
   maxDirectoryBytes?: number;
   maxDirectoryKeys?: number;
+  /**
+   * Trusted key snapshot for exactly ONE canonical agent URI. When present (even empty) NO fetch
+   * is performed; a keyid absent from this set yields NEUTRAL `key_not_in_snapshot`.
+   */
+  snapshotKeys?: readonly Jwk[];
+  /** Cache namespace — the canonical agent URI. Prevents cross-agent key reuse. */
+  keyScope?: string;
+  /** When set, verify only this Signature-Input label. */
+  memberLabel?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -130,9 +161,9 @@ export interface VerifyWebBotAuthOptions {
 /* -------------------------------------------------------------------------- */
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const WELL_KNOWN_SUFFIX = '/.well-known/http-message-signatures-directory';
 const ALLOWED_PARAMS = new Set(['created', 'expires', 'keyid', 'tag', 'alg']);
+const LABEL_RE = /^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/;
 
 function isAscii(value: string): boolean {
   return !/[^\x00-\x7F]/.test(value);
@@ -246,65 +277,295 @@ function validHttpsUrl(raw: string): boolean {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Signature-Agent: legacy quoted string + draft dictionary form              */
+/* Signature-Agent: legacy bare/quoted + draft dictionary + direct JWK Set URI  */
 /* -------------------------------------------------------------------------- */
 
-function parseAgent(rawAgent: HeaderValue): Pick<ParsedWebBotAuth, 'agentUrl' | 'agentComponentValue' | 'agentForm' | 'error'> {
-  const none = { agentUrl: null, agentComponentValue: null, agentForm: null, error: null } as const;
-  if (rawAgent === undefined || rawAgent === null) return none;
+interface AgentSet {
+  text: string | null;
+  /** A single bare/quoted value (legacy form). */
+  legacy: string | null;
+  /** Dictionary member key -> raw member value token. */
+  members: Map<string, string>;
+  /** Dictionary member keys that carried structured-field parameters (always ignored). */
+  ignored: Set<string>;
+  error: string | null;
+}
+
+function parseAgentSet(rawAgent: HeaderValue): AgentSet {
+  const empty: AgentSet = { text: null, legacy: null, members: new Map(), ignored: new Set(), error: null };
+  if (rawAgent === undefined || rawAgent === null) return empty;
   const head = headerText(rawAgent);
-  if (head === '__DUPLICATE__') return { ...none, error: 'duplicate_signature_agent' };
+  if (head === '__DUPLICATE__') return { ...empty, error: 'duplicate_signature_agent' };
   const text = (head ?? '').trim();
-  if (!text) return { ...none, error: 'missing_signature_agent' };
+  if (!text) return { ...empty, text, error: 'missing_signature_agent' };
 
-  let url: string | null = null;
-  let form: 'legacy' | 'dictionary' = 'legacy';
-
+  // Explicit JWK Set URI / legacy quoted string: one value for every signature label.
   if (text.startsWith('"') && text.endsWith('"')) {
     const matches = text.match(/"(?:[^"\\]|\\.)*"/g) ?? [];
     if (matches.length !== 1 || matches[0] !== text) {
-      return { ...none, error: 'ambiguous_signature_agent' };
+      return { ...empty, text, error: 'ambiguous_signature_agent' };
     }
-    url = unquote(text);
-    if (url === null) return { ...none, error: 'invalid_signature_agent' };
-  } else {
+    return { ...empty, text, legacy: text };
+  }
+  if (validHttpsUrl(text)) return { ...empty, text, legacy: text };
+
+  // Structured dictionary. Members carrying parameters are ignored, never trusted.
+  const members = new Map<string, string>();
+  const ignored = new Set<string>();
+  for (const member of splitTopLevel(text, ',')) {
+    const eq = member.indexOf('=');
+    if (eq <= 0) continue;
+    const name = member.slice(0, eq).trim();
+    if (!LABEL_RE.test(name)) continue;
+    const rest = member.slice(eq + 1).trim();
+    if (splitTopLevel(rest, ';').length !== 1) {
+      ignored.add(name);
+      continue;
+    }
+    members.set(name, rest);
+  }
+  if (members.size === 0 && ignored.size === 0) return { ...empty, text, error: 'invalid_signature_agent' };
+  return { text, legacy: null, members, ignored, error: null };
+}
+
+type AgentResolution = Pick<ParsedWebBotAuth, 'agentUrl' | 'agentComponentValue' | 'agentForm' | 'error'>;
+
+/** Resolve the member selected by a covered `;key="label"` param (or the signature label). */
+function resolveAgent(set: AgentSet, key: string | null): AgentResolution {
+  const none: AgentResolution = { agentUrl: null, agentComponentValue: null, agentForm: null, error: null };
+  if (set.error) return { ...none, error: set.error };
+  const text = set.text as string;
+
+  let raw: string | null = null;
+  let form: 'legacy' | 'dictionary' = 'legacy';
+  let keyed = false;
+  if (key && set.ignored.has(key)) return { ...none, error: 'invalid_signature_agent' };
+  if (key && set.members.has(key)) {
+    raw = set.members.get(key) as string;
     form = 'dictionary';
-    const members = splitTopLevel(text, ',');
-    for (const member of members) {
-      const eq = member.indexOf('=');
-      if (eq <= 0) continue;
-      const firstValue = splitTopLevel(member.slice(eq + 1).trim(), ';')[0] ?? '';
-      const candidate = unquote(firstValue);
-      if (candidate !== null && validHttpsUrl(candidate)) {
-        url = candidate;
-        break;
-      }
-    }
-    if (url === null) return { ...none, error: 'invalid_signature_agent' };
+    keyed = true;
+  } else if (set.legacy !== null) {
+    raw = set.legacy;
+    form = 'legacy';
+  } else if (set.members.size === 1) {
+    // Backward-compatible single-member fallback (older drafts used a fixed member name).
+    raw = Array.from(set.members.values())[0];
+    form = 'dictionary';
+  } else {
+    return { ...none, error: 'invalid_signature_agent' };
   }
 
-  if (!validHttpsUrl(url)) return { ...none, error: 'invalid_signature_agent_url' };
-  return { agentUrl: url, agentComponentValue: text, agentForm: form, error: null };
+  const candidate = unquote(raw) ?? (validHttpsUrl(raw) ? raw : null);
+  if (candidate === null || !validHttpsUrl(candidate)) {
+    return { ...none, error: 'invalid_signature_agent_url' };
+  }
+  // A keyed covered component selects one dictionary member; an unparameterized
+  // `signature-agent` identifier uses the whole serialized field value (RFC 9421).
+  return {
+    agentUrl: candidate,
+    agentComponentValue: keyed ? raw : text,
+    agentForm: form,
+    error: null,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
 /* Pure helpers                                                                */
 /* -------------------------------------------------------------------------- */
 
+interface CoveredParse {
+  names: string[];
+  raws: string[];
+  keyParam: string | null;
+  error: string | null;
+}
+
 /**
- * Parse Signature / Signature-Input / Signature-Agent structured fields.
- * Never throws. Duplicate labels, duplicate components and unknown params are rejected.
+ * Parse an inner-list covered-component sequence. Component parameters (e.g.
+ * `signature-agent;key="sig1"`) are preserved verbatim for the signature base while the
+ * normalized name is used for policy checks.
  */
-export function parseSignatureHeaders(
+function parseCovered(text: string): CoveredParse {
+  const names: string[] = [];
+  const raws: string[] = [];
+  let keyParam: string | null = null;
+  let i = 0;
+  const fail = (): CoveredParse => ({ names, raws, keyParam, error: 'invalid_covered_component' });
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    if (text[i] !== '"') return fail();
+    const start = i;
+    i++;
+    let name = '';
+    let closed = false;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '\\') {
+        if (i + 1 >= text.length) break;
+        name += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        closed = true;
+        break;
+      }
+      name += ch;
+      i++;
+    }
+    if (!closed || !name || !isAscii(name)) return fail();
+    let raw = text.slice(start, i);
+
+    // Structured-field parameters attached to this covered identifier.
+    while (i < text.length) {
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (i >= text.length || text[i] !== ';') break;
+      const pstart = i;
+      i++;
+      while (i < text.length && /\s/.test(text[i])) i++;
+      const ps = i;
+      while (i < text.length && /[A-Za-z0-9_!#$%&'*+.^_`|~-]/.test(text[i])) i++;
+      const pname = text.slice(ps, i);
+      if (!pname) return fail();
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (i >= text.length || text[i] !== '=') return fail();
+      i++;
+      while (i < text.length && /\s/.test(text[i])) i++;
+      let pval = '';
+      if (i < text.length && text[i] === '"') {
+        i++;
+        let pclosed = false;
+        while (i < text.length) {
+          const ch = text[i];
+          if (ch === '\\') {
+            pval += text[i + 1] ?? '';
+            i += 2;
+            continue;
+          }
+          if (ch === '"') {
+            i++;
+            pclosed = true;
+            break;
+          }
+          pval += ch;
+          i++;
+        }
+        if (!pclosed || !isAscii(pval)) return fail();
+      } else {
+        const vs = i;
+        while (i < text.length && /[A-Za-z0-9_!#$%&'*+.^_`|~:\/.-]/.test(text[i])) i++;
+        pval = text.slice(vs, i);
+        if (!pval || !isAscii(pval)) return fail();
+      }
+      raw += text.slice(pstart, i);
+      if (pname.toLowerCase() === 'key' && name.toLowerCase() === 'signature-agent') keyParam = pval;
+    }
+
+    const lowered = name.toLowerCase();
+    if (lowered === '@signature-params') return { names, raws, keyParam, error: 'reserved_covered_component' };
+    if (names.includes(lowered)) return { names, raws, keyParam, error: 'duplicate_covered_component' };
+    names.push(lowered);
+    raws.push(raw);
+  }
+  if (names.length === 0) return fail();
+  return { names, raws, keyParam, error: null };
+}
+
+/**
+ * Parse every Signature-Input label into an independent member. Never throws. Structural errors
+ * that apply to the whole request are reported in `ParsedSignatureSet.error`; per-label errors are
+ * attached to the member so the verifier can skip just that signature.
+ */
+export function parseSignatureHeadersMulti(
   rawSignature: HeaderValue,
   rawInput: HeaderValue,
   rawAgent?: HeaderValue,
+): ParsedSignatureSet {
+  const set: ParsedSignatureSet = { present: false, members: [], error: null };
+  const sigHead = headerText(rawSignature);
+  const inHead = headerText(rawInput);
+  set.present = Boolean((sigHead && sigHead.trim()) || (inHead && inHead.trim()));
+  if (!set.present) return set;
+
+  const agentSet = parseAgentSet(rawAgent);
+  if (sigHead === null || inHead === null) {
+    set.error = 'missing_signature_header';
+    return set;
+  }
+  if (sigHead === '__DUPLICATE__' || inHead === '__DUPLICATE__') {
+    set.error = 'duplicate_signature_header';
+    return set;
+  }
+  if (agentSet.error && rawAgent !== undefined && rawAgent !== null) {
+    set.error = agentSet.error;
+    return set;
+  }
+
+  // --- Signature: dictionary label -> byte sequence `:base64:`.
+  const sigByLabel = new Map<string, Uint8Array>();
+  for (const part of splitTopLevel(sigHead.trim(), ',')) {
+    const sep = part.indexOf('=');
+    if (sep <= 0) {
+      set.error = 'invalid_signature';
+      return set;
+    }
+    const label = part.slice(0, sep).trim();
+    if (!LABEL_RE.test(label)) {
+      set.error = 'invalid_signature_label';
+      return set;
+    }
+    if (sigByLabel.has(label)) {
+      set.error = 'duplicate_signature_label';
+      return set;
+    }
+    const value = part.slice(sep + 1).trim();
+    if (value.length < 2 || value[0] !== ':' || value[value.length - 1] !== ':') {
+      set.error = 'signature_not_byte_sequence';
+      return set;
+    }
+    const bytes = base64ToBytes(value.slice(1, -1));
+    if (!bytes) {
+      set.error = 'invalid_signature_base64';
+      return set;
+    }
+    sigByLabel.set(label, bytes);
+  }
+  if (sigByLabel.size === 0) {
+    set.error = 'empty_signature';
+    return set;
+  }
+
+  const inputMembers = splitTopLevel(inHead.trim(), ',');
+  if (inputMembers.length === 0) {
+    set.error = 'empty_signature_input';
+    return set;
+  }
+  const seenLabels = new Set<string>();
+  for (const member of inputMembers) {
+    const parsed = parseInputMember(member, agentSet, sigByLabel);
+    if (seenLabels.has(parsed.label ?? '')) {
+      set.error = 'duplicate_signature_label';
+      return set;
+    }
+    if (parsed.label) seenLabels.add(parsed.label);
+    set.members.push(parsed);
+  }
+  return set;
+}
+
+function parseInputMember(
+  member: string,
+  agentSet: AgentSet,
+  sigByLabel: Map<string, Uint8Array>,
 ): ParsedWebBotAuth {
   const parsed: ParsedWebBotAuth = {
-    present: false,
+    present: true,
     label: null,
     rawInputValue: null,
     covered: [],
+    coveredRaw: [],
     params: {},
     signatureBytes: null,
     agentUrl: null,
@@ -312,44 +573,13 @@ export function parseSignatureHeaders(
     agentForm: null,
     error: null,
   };
-
-  const sigHead = headerText(rawSignature);
-  const inHead = headerText(rawInput);
-  parsed.present = Boolean((sigHead && sigHead.trim()) || (inHead && inHead.trim()));
-  if (!parsed.present) return parsed;
-
-  const agent = parseAgent(rawAgent);
-  parsed.agentUrl = agent.agentUrl;
-  parsed.agentComponentValue = agent.agentComponentValue;
-  parsed.agentForm = agent.agentForm;
-
-  if (sigHead === null || inHead === null) {
-    parsed.error = 'missing_signature_header';
-    return parsed;
-  }
-  if (sigHead === '__DUPLICATE__' || inHead === '__DUPLICATE__') {
-    parsed.error = 'duplicate_signature_header';
-    return parsed;
-  }
-  if (agent.error && rawAgent !== undefined && rawAgent !== null) {
-    parsed.error = agent.error;
-    return parsed;
-  }
-
-  // --- Signature-Input: dictionary with exactly one label -> inner list + params.
-  const inputMembers = splitTopLevel(inHead.trim(), ',');
-  if (inputMembers.length !== 1) {
-    parsed.error = inputMembers.length === 0 ? 'empty_signature_input' : 'duplicate_signature_label';
-    return parsed;
-  }
-  const member = inputMembers[0];
   const eq = member.indexOf('=');
   if (eq <= 0) {
     parsed.error = 'invalid_signature_input';
     return parsed;
   }
   const label = member.slice(0, eq).trim();
-  if (!/^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/.test(label)) {
+  if (!LABEL_RE.test(label)) {
     parsed.error = 'invalid_signature_label';
     return parsed;
   }
@@ -366,36 +596,11 @@ export function parseSignatureHeaders(
   }
   parsed.rawInputValue = value; // verbatim, label stripped (RFC 9421 §2.3)
 
-  const coveredText = value.slice(1, close);
-  const tokenPattern = /"(?:[^"\\]|\\.)*"/g;
-  let cursor = 0;
-  let tokenMatch: RegExpExecArray | null;
-  while ((tokenMatch = tokenPattern.exec(coveredText)) !== null) {
-    const token = tokenMatch[0];
-    const gap = coveredText.slice(cursor, tokenMatch.index);
-    if (gap.trim() !== '') {
-      parsed.error = 'invalid_covered_component';
-      return parsed;
-    }
-    const name = unquote(token);
-    if (name === null || !name || !isAscii(name)) {
-      parsed.error = 'invalid_covered_component';
-      return parsed;
-    }
-    const lowered = name.toLowerCase();
-    if (lowered === '@signature-params') {
-      parsed.error = 'reserved_covered_component';
-      return parsed;
-    }
-    if (parsed.covered.includes(lowered)) {
-      parsed.error = 'duplicate_covered_component';
-      return parsed;
-    }
-    parsed.covered.push(lowered);
-    cursor = tokenMatch.index + token.length;
-  }
-  if (coveredText.slice(cursor).trim() !== '' || parsed.covered.length === 0) {
-    parsed.error = 'invalid_covered_component';
+  const covered = parseCovered(value.slice(1, close));
+  parsed.covered = covered.names;
+  parsed.coveredRaw = covered.raws;
+  if (covered.error) {
+    parsed.error = covered.error;
     return parsed;
   }
 
@@ -438,31 +643,22 @@ export function parseSignatureHeaders(
     }
   }
 
-  // --- Signature: dictionary label -> byte sequence `:base64:`.
-  const sigMembers = splitTopLevel(sigHead.trim(), ',');
-  if (sigMembers.length !== 1) {
-    parsed.error = sigMembers.length === 0 ? 'empty_signature' : 'duplicate_signature_label';
-    return parsed;
+  // Signature-Agent is optional at parse time: the JWK Set's own possession signature has no
+  // such header. Policy (`enforcePolicy`) requires it for `web-bot-auth` request signatures.
+  if (agentSet.text !== null) {
+    const agent = resolveAgent(agentSet, covered.keyParam ?? label);
+    parsed.agentUrl = agent.agentUrl;
+    parsed.agentComponentValue = agent.agentComponentValue;
+    parsed.agentForm = agent.agentForm;
+    if (agent.error) {
+      parsed.error = agent.error;
+      return parsed;
+    }
   }
-  const sigPart = sigMembers[0];
-  const sep = sigPart.indexOf('=');
-  if (sep <= 0) {
-    parsed.error = 'invalid_signature';
-    return parsed;
-  }
-  const sigLabel = sigPart.slice(0, sep).trim();
-  if (sigLabel !== label) {
-    parsed.error = 'signature_label_mismatch';
-    return parsed;
-  }
-  const sigValue = sigPart.slice(sep + 1).trim();
-  if (sigValue.length < 2 || sigValue[0] !== ':' || sigValue[sigValue.length - 1] !== ':') {
-    parsed.error = 'signature_not_byte_sequence';
-    return parsed;
-  }
-  const bytes = base64ToBytes(sigValue.slice(1, -1));
+
+  const bytes = sigByLabel.get(label);
   if (!bytes) {
-    parsed.error = 'invalid_signature_base64';
+    parsed.error = 'signature_label_mismatch';
     return parsed;
   }
   parsed.signatureBytes = bytes;
@@ -470,8 +666,45 @@ export function parseSignatureHeaders(
 }
 
 /**
+ * Legacy single-member projection used by existing consumers. The authoritative multi-label
+ * parser is `parseSignatureHeadersMulti`; this returns the first member (or the request-level
+ * error) so callers written for one signature keep working unchanged.
+ */
+export function parseSignatureHeaders(
+  rawSignature: HeaderValue,
+  rawInput: HeaderValue,
+  rawAgent?: HeaderValue,
+): ParsedWebBotAuth {
+  const parsed: ParsedWebBotAuth = {
+    present: false,
+    label: null,
+    rawInputValue: null,
+    covered: [],
+    coveredRaw: [],
+    params: {},
+    signatureBytes: null,
+    agentUrl: null,
+    agentComponentValue: null,
+    agentForm: null,
+    error: null,
+  };
+  const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
+  parsed.present = set.present;
+  if (set.error) {
+    parsed.error = set.error;
+    return parsed;
+  }
+  if (set.members.length === 0) return parsed;
+  const first = set.members[0];
+  first.present = true;
+  return first;
+}
+
+/**
  * Build the RS4 signature base. Each covered component contributes one ASCII line; the final
  * line carries the raw Signature-Input member value. There is deliberately NO trailing LF.
+ * The component identifier is emitted verbatim (`coveredRaw`) so `signature-agent;key="label"`
+ * survives byte-for-byte.
  */
 export function buildSignatureBase(
   input: ParsedWebBotAuth,
@@ -481,11 +714,14 @@ export function buildSignatureBase(
   if (!components || typeof components !== 'object') return null;
   if (!isAscii(input.rawInputValue)) return null;
   const lines: string[] = [];
-  for (const name of input.covered) {
+  for (let i = 0; i < input.covered.length; i++) {
+    const name = input.covered[i];
     if (!/^[a-z0-9@_-]+$/.test(name) || !isAscii(name)) return null;
     const value = components[name];
     if (value === undefined || value === null || !isAscii(value) || /[\r\n]/.test(value)) return null;
-    lines.push(`"${name}": ${value}`);
+    const identifier = input.coveredRaw?.[i] ?? `"${name}"`;
+    if (!identifier || !isAscii(identifier) || /[\r\n]/.test(identifier)) return null;
+    lines.push(`${identifier}: ${value}`);
   }
   lines.push(`"@signature-params": ${input.rawInputValue}`);
   const base = lines.join('\n');
@@ -502,7 +738,10 @@ export async function jwkThumbprint(x: string, subtle?: SubtleLike): Promise<str
   return bytesToBase64Url(new Uint8Array(digest));
 }
 
-/** Pure policy gate. Enforces alg, tag, required params, time window and coverage. */
+/**
+ * Pure policy gate. Enforces alg, tag, required params, the deployment time window and coverage.
+ * Bounds: created <= now+60s, expires >= now-60s, expires-created <= 300s.
+ */
 export function enforcePolicy(parsed: ParsedWebBotAuth, nowMs: number): PolicyResult {
   if (!parsed || !parsed.present) return { ok: false, reason: 'no_signature' };
   if (parsed.error) return { ok: false, reason: parsed.error };
@@ -515,7 +754,10 @@ export function enforcePolicy(parsed: ParsedWebBotAuth, nowMs: number): PolicyRe
   if (!/^[A-Za-z0-9_-]{43}$/.test(p.keyid)) return { ok: false, reason: 'invalid_keyid_format' };
   if (!Number.isFinite(nowMs)) return { ok: false, reason: 'invalid_now' };
   if (p.expires < p.created) return { ok: false, reason: 'expires_before_created' };
+  if (p.expires - p.created > 300) return { ok: false, reason: 'window_too_long' };
   const nowSec = Math.floor(nowMs / 1000);
+  if (p.created > nowSec + 60) return { ok: false, reason: 'created_in_future' };
+  if (p.expires < nowSec - 60) return { ok: false, reason: 'expired' };
   if (!(p.created <= nowSec && nowSec <= p.expires)) return { ok: false, reason: 'outside_validity_window' };
   if (!parsed.covered.includes('@authority') || !parsed.covered.includes('signature-agent')) {
     return { ok: false, reason: 'missing_covered_component' };
@@ -575,8 +817,8 @@ function timeoutSignal(ms: number): { signal: unknown; cancel(): void } {
   return { signal: controller.signal, cancel: () => clearTimeout(timer) };
 }
 
-function cacheKey(url: string, keyid: string): string {
-  return `${url}\u0000${keyid}`;
+function cacheKey(scope: string, url: string, keyid: string): string {
+  return `${scope}\u0000${url}\u0000${keyid}`;
 }
 
 function ttlFromCacheControl(header: string | null, nowMs: number): number {
@@ -586,12 +828,28 @@ function ttlFromCacheControl(header: string | null, nowMs: number): number {
   return nowMs + ttl;
 }
 
+function optionalFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 function sanitizeJwk(raw: unknown): Jwk | null {
   if (!raw || typeof raw !== 'object') return null;
   const record = raw as Record<string, unknown>;
   if (record.kty !== 'OKP' || record.crv !== 'Ed25519' || typeof record.x !== 'string') return null;
   if (!xBytes(record.x)) return null;
-  return { kty: 'OKP', crv: 'Ed25519', x: record.x };
+  const jwk: Jwk = { kty: 'OKP', crv: 'Ed25519', x: record.x };
+  if (typeof record.kid === 'string' && record.kid) jwk.kid = record.kid;
+  const nbf = optionalFiniteNumber(record.nbf);
+  if (nbf !== undefined) jwk.nbf = nbf;
+  const exp = optionalFiniteNumber(record.exp);
+  if (exp !== undefined) jwk.exp = exp;
+  return jwk;
+}
+
+function keyTimeValid(jwk: Jwk, nowSec: number): boolean {
+  if (typeof jwk.nbf === 'number' && jwk.nbf > nowSec) return false;
+  if (typeof jwk.exp === 'number' && jwk.exp < nowSec) return false;
+  return true;
 }
 
 async function verifyEd25519(
@@ -621,18 +879,20 @@ type KeyLookup =
   | { ok: false; reason: string };
 
 /**
- * Fetch + authenticate a directory key. Cache key is (URL, keyid); all published keys are cached
- * so old keyids survive a rotation overlap. A transient fetch failure never evicts a cached key;
+ * Fetch + authenticate a JWK Set. Cache key is (scope, URL, keyid), so a key learned for one
+ * canonical agent URI can never verify a different agent. All published keys are cached so old
+ * keyids survive a rotation overlap. A transient fetch failure never evicts a cached key;
  * negative results are cached for at most five minutes.
  */
 async function fetchDirectoryKey(
   url: string,
   keyid: string,
   opts: Required<Pick<VerifyWebBotAuthOptions, 'nowMs' | 'timeoutMs' | 'maxDirectoryBytes' | 'maxDirectoryKeys' | 'subtle'>> &
-    Pick<VerifyWebBotAuthOptions, 'fetch' | 'cache'>,
+    Pick<VerifyWebBotAuthOptions, 'fetch' | 'cache' | 'keyScope'>,
 ): Promise<KeyLookup> {
   const cache = opts.cache;
-  const ck = cacheKey(url, keyid);
+  const scope = opts.keyScope ?? '';
+  const ck = cacheKey(scope, url, keyid);
   const cached = cache?.get(ck);
   if (cached?.kind === 'keys' && cached.expiresAtMs > opts.nowMs) {
     return { ok: true, jwk: cached.jwk as Jwk, keySource: 'cache' };
@@ -671,14 +931,17 @@ async function fetchDirectoryKey(
     if (keys.length > opts.maxDirectoryKeys) throw new Error('too_many_directory_keys');
 
     const byKid = new Map<string, Jwk>();
+    const nowSec = Math.floor(opts.nowMs / 1000);
     for (const raw of keys) {
       const jwk = sanitizeJwk(raw);
-      if (!jwk) continue;
+      if (!jwk || !keyTimeValid(jwk, nowSec)) continue;
+      // keyid is normatively the RFC 7638 thumbprint; jwk.kid is accepted as a superset alias.
       byKid.set(await jwkThumbprint(jwk.x, opts.subtle), jwk);
+      if (jwk.kid) byKid.set(jwk.kid, jwk);
     }
     if (byKid.size === 0) throw new Error('no_valid_directory_keys');
 
-    // Possession proof: the directory's own HTTP Message Signature (tag
+    // Possession proof: the JWK Set's own HTTP Message Signature (tag
     // http-message-signatures-directory) must verify under a key it publishes.
     const dirSig = responseHeader(response.headers, 'signature') ?? '';
     const dirInput = responseHeader(response.headers, 'signature-input') ?? '';
@@ -708,7 +971,7 @@ async function fetchDirectoryKey(
 
     const expiresAtMs = ttlFromCacheControl(responseHeader(response.headers, 'cache-control'), opts.nowMs);
     for (const [kid, jwk] of byKid) {
-      cache?.set(cacheKey(url, kid), { kind: 'keys', jwk, fetchedAtMs: opts.nowMs, expiresAtMs });
+      cache?.set(cacheKey(scope, url, kid), { kind: 'keys', jwk, fetchedAtMs: opts.nowMs, expiresAtMs });
     }
     const wanted = byKid.get(keyid);
     if (!wanted) return { ok: false, reason: 'keyid_not_published' };
@@ -738,63 +1001,147 @@ async function fetchDirectoryKey(
   }
 }
 
+/**
+ * Resolve the direct JWK Set URI for an agent. Protocol-01: an explicit path (including
+ * `/jwks.json` or the well-known path) is a direct JWK Set URI and is NEVER extended. Only a
+ * bare origin falls back to the well-known directory (earlier drafts / backward compatibility).
+ */
 export function directoryUrlFor(agentUrl: string): string {
   const url = new URL(agentUrl);
-  const path = url.pathname.replace(/\/+$/, '');
-  if (path !== WELL_KNOWN_SUFFIX) url.pathname = path + WELL_KNOWN_SUFFIX;
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/') url.pathname = WELL_KNOWN_SUFFIX;
+  else url.pathname = path;
   url.hash = '';
   return url.toString();
+}
+
+type SnapshotLookup =
+  | { ok: true; jwk: Jwk }
+  | { ok: false; reason: string };
+
+/** Snapshot-only lookup: no fetch, no network, key scoped to one canonical agent URI. */
+async function lookupSnapshotKey(
+  keys: readonly Jwk[],
+  keyid: string,
+  nowMs: number,
+  subtle: SubtleLike,
+): Promise<SnapshotLookup> {
+  const nowSec = Math.floor(nowMs / 1000);
+  const candidates = new Map<string, Jwk>();
+  for (const raw of keys) {
+    const jwk = sanitizeJwk(raw);
+    if (!jwk || !keyTimeValid(jwk, nowSec)) continue;
+    const thumb = await jwkThumbprint(jwk.x, subtle);
+    candidates.set(thumb, jwk);
+    if (jwk.kid) candidates.set(jwk.kid, jwk);
+  }
+  const wanted = candidates.get(keyid);
+  if (!wanted) return { ok: false, reason: 'key_not_in_snapshot' };
+  return { ok: true, jwk: wanted };
 }
 
 /* -------------------------------------------------------------------------- */
 /* Async verification entry point                                              */
 /* -------------------------------------------------------------------------- */
 
-/** Verify a Web Bot Auth request. Never throws; always returns NEUTRAL, VALID, or INVALID. */
+/**
+ * Verify a Web Bot Auth request. Never throws; always returns NEUTRAL, VALID, or INVALID.
+ * Every Signature-Input label is considered independently; any label that verifies wins.
+ */
 export async function verifyWebBotAuthRequest(opts: VerifyWebBotAuthOptions): Promise<WebBotAuthOutcome> {
   const options = opts ?? ({} as VerifyWebBotAuthOptions);
   const nowMs = Number.isFinite(options.nowMs) ? (options.nowMs as number) : Date.now();
   try {
-    const parsed = parseSignatureHeaders(options.rawSignature, options.rawInput, options.rawAgent);
-    if (!parsed.present) return resolveOutcome({ state: 'absent' });
-    const policy = enforcePolicy(parsed, nowMs);
-    if (!policy.ok) return resolveOutcome({ state: 'policy_error', reason: policy.reason ?? 'policy_failed' });
+    const set = parseSignatureHeadersMulti(options.rawSignature, options.rawInput, options.rawAgent);
+    if (!set.present) return resolveOutcome({ state: 'absent' });
+    if (set.error) return resolveOutcome({ state: 'parse_error', reason: set.error });
+
+    const members = options.memberLabel
+      ? set.members.filter((member) => member.label === options.memberLabel)
+      : set.members;
+    if (members.length === 0) return resolveOutcome({ state: 'absent', reason: 'no_matching_signature_label' });
 
     const subtle = options.subtle ?? getGlobalSubtle();
     if (!subtle) return resolveOutcome({ state: 'unverified', reason: 'crypto_unavailable' });
 
     const authority = options.authority ?? '';
     if (!authority || !isAscii(authority)) return resolveOutcome({ state: 'policy_error', reason: 'invalid_authority' });
-    const base = buildSignatureBase(parsed, {
-      '@authority': authority,
-      'signature-agent': parsed.agentComponentValue as string,
-    });
-    if (!base) return resolveOutcome({ state: 'policy_error', reason: 'signature_base_unavailable' });
 
-    const agentUrl = parsed.agentUrl as string;
-    const keyid = parsed.params.keyid as string;
-    const directoryUrl = directoryUrlFor(agentUrl);
-    const lookup = await fetchDirectoryKey(directoryUrl, keyid, {
-      nowMs,
-      subtle,
-      fetch: options.fetch,
-      cache: options.cache,
-      timeoutMs: Number.isFinite(options.timeoutMs) ? (options.timeoutMs as number) : 5000,
-      maxDirectoryBytes: Number.isFinite(options.maxDirectoryBytes) ? (options.maxDirectoryBytes as number) : 65_536,
-      maxDirectoryKeys: Number.isFinite(options.maxDirectoryKeys) ? (options.maxDirectoryKeys as number) : 100,
-    });
-    if (!lookup.ok) return resolveOutcome({ state: 'unverified', reason: lookup.reason });
+    let neutralReason: string | null = null;
+    let invalidReason: string | null = null;
+    let mismatch = false;
 
-    const valid = await verifyEd25519(subtle, lookup.jwk, parsed.signatureBytes as Uint8Array, base);
-    if (!valid) return resolveOutcome({ state: 'signature_mismatch' });
-    return resolveOutcome({
-      state: 'verified',
-      keyid,
-      agentUrl,
-      directoryUrl,
-      keySource: lookup.keySource,
-      verifiedAtMs: nowMs,
-    });
+    for (const parsed of members) {
+      if (parsed.error) {
+        invalidReason = parsed.error;
+        continue;
+      }
+      const policy = enforcePolicy(parsed, nowMs);
+      if (!policy.ok) {
+        invalidReason = policy.reason ?? 'policy_failed';
+        continue;
+      }
+      const base = buildSignatureBase(parsed, {
+        '@authority': authority,
+        'signature-agent': parsed.agentComponentValue as string,
+      });
+      if (!base) {
+        invalidReason = 'signature_base_unavailable';
+        continue;
+      }
+
+      const agentUrl = parsed.agentUrl as string;
+      const keyid = parsed.params.keyid as string;
+      let jwk: Jwk | null = null;
+      let keySource: 'directory' | 'cache' | 'snapshot' = 'directory';
+
+      if (options.snapshotKeys !== undefined) {
+        const lookup = await lookupSnapshotKey(options.snapshotKeys, keyid, nowMs, subtle);
+        if (!lookup.ok) {
+          neutralReason = lookup.reason; // fail-open: key_not_in_snapshot
+          continue;
+        }
+        jwk = lookup.jwk;
+        keySource = 'snapshot';
+      } else {
+        const directoryUrl = directoryUrlFor(agentUrl);
+        const lookup = await fetchDirectoryKey(directoryUrl, keyid, {
+          nowMs,
+          subtle,
+          fetch: options.fetch,
+          cache: options.cache,
+          keyScope: options.keyScope ?? '',
+          timeoutMs: Number.isFinite(options.timeoutMs) ? (options.timeoutMs as number) : 5000,
+          maxDirectoryBytes: Number.isFinite(options.maxDirectoryBytes) ? (options.maxDirectoryBytes as number) : 65_536,
+          maxDirectoryKeys: Number.isFinite(options.maxDirectoryKeys) ? (options.maxDirectoryKeys as number) : 100,
+        });
+        if (!lookup.ok) {
+          neutralReason = lookup.reason;
+          continue;
+        }
+        jwk = lookup.jwk;
+        keySource = lookup.keySource;
+      }
+
+      const valid = await verifyEd25519(subtle, jwk, parsed.signatureBytes as Uint8Array, base);
+      if (!valid) {
+        mismatch = true;
+        continue;
+      }
+      return resolveOutcome({
+        state: 'verified',
+        keyid,
+        agentUrl,
+        directoryUrl: options.snapshotKeys !== undefined ? agentUrl : directoryUrlFor(agentUrl),
+        keySource,
+        verifiedAtMs: nowMs,
+      });
+    }
+
+    // Inconclusive verification is always NEUTRAL; an authenticated mismatch stays INVALID.
+    if (neutralReason) return resolveOutcome({ state: 'unverified', reason: neutralReason });
+    if (mismatch) return resolveOutcome({ state: 'signature_mismatch' });
+    return resolveOutcome({ state: 'policy_error', reason: invalidReason ?? 'policy_failed' });
   } catch {
     return resolveOutcome({ state: 'unverified', reason: 'verification_error' });
   }

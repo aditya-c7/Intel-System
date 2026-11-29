@@ -72,6 +72,14 @@ Location is resolved from Cloudflare `request.cf` first, then a provider consens
 
 </details>
 
+### Web Bot Auth signer snapshot and edge bot category
+
+Web Bot Auth verification on the request hot path is **zero-runtime-fetch**: keys come from the reviewed snapshot embedded in `src/lib/radarWbaSigners.ts`, not from a live Cloudflare Radar call. `npm run sync:radar` builds that snapshot from Cloudflare Radar (JWKS plus agent metadata) into `src/lib/radarWbaSigners.ts` and then regenerates `api/index.js`. With `CLOUDFLARE_API_TOKEN` missing, or a token without Radar read permission, it skips cleanly with an actionable warning and leaves the reviewed stub untouched. A refreshed snapshot is a review input, not an auto-deploy: the read-only `sync-radar-signers.yml` workflow checks drift daily and uploads an artifact when drift is found, but never pushes or deploys. Applying a reviewed snapshot still goes through the manual deploy gate in [CLOUDFLARE.md](./CLOUDFLARE.md#deploy).
+
+Pinned anchors take precedence over Radar-derived entries. An entry's `trustScope` is either `domain_well_known` (keys from the agent domain's well-known directory) or `exact_uri` (only that exact directory URI), and key lookup is bound to the pair `(agent URI, key)` — a key published for one agent URI cannot verify another agent's signature.
+
+The free all-plan `request.cf.verifiedBotCategory` is stripped from inbound lookalike headers and sealed inside the HMAC-signed `x-intel-edge-geo` envelope. The origin uses it only when that envelope is MAC-verified, and its attribution precedence is below a cryptographically verified Web Bot Auth signature and below official operator IP feeds. An invalid WBA signature never grants a verified-bot identity: the claimed bot is reported as `spoofed_bot`. Missing signatures and verification outages still fail open for visitor admission.
+
 ## Dashboard
 
 - **Identity header:** visitor and hardware identity, returning or first-seen state, a categorical confidence tier (with calibration state), the winning match mode, and the consistency verdict.

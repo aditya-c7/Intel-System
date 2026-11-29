@@ -33,6 +33,7 @@ import type {
   VpnMethodsMirror,
   WbaStatusMirror,
 } from '../lib/telemetryContract';
+import { AGENT_BY_ID } from '../lib/agentRegistry';
 import type { IntelVisitorResponse } from '../types/visitor';
 
 export const SWIFTSHADER_LABEL = 'Software-Rendered Graphics (SwiftShader)';
@@ -310,6 +311,42 @@ export function canonicalAgentVerified(view: CanonicalView): boolean {
 /** True only when the server's proof says the agent identity claim FAILED verification. */
 export function canonicalAgentSpoofed(view: CanonicalView): boolean {
   return view.bot_info?.identity === 'spoofed' || view.wba_status === 'invalid';
+}
+
+/**
+ * Pure Radar / registry fallback for `bot_info` when the automation axis did not carry one.
+ * The resolved id selects the exact agent definition: name, operator and canonical category are
+ * classification text from that definition (including Radar metadata), never proof. The identity
+ * grade is derived ONLY from canonical proof through `canonicalAgentSpoofed` /
+ * `canonicalAgentVerified`; an unproven id stays `unknown` (badge Unverified), and Radar `kind` /
+ * `category` / `canonicalCategory` can never verify it.
+ */
+export function radarBotInfoFor(
+  verifiedAgentId: string | null | undefined,
+  aiAgentId: string | null | undefined,
+  proof: Pick<
+    CanonicalView,
+    'bot_info' | 'aiAgent' | 'verifiedAgentId' | 'wba_status' | 'official_bot_feed_match'
+  >
+): AutomationAxes['bot_info'] {
+  const id = [verifiedAgentId, aiAgentId]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .find((value) => value !== '');
+  if (!id) return null;
+  const def = AGENT_BY_ID[id];
+  if (!def) return null;
+  const proofView = proof as CanonicalView;
+  const identity = canonicalAgentSpoofed(proofView)
+    ? 'spoofed'
+    : canonicalAgentVerified(proofView)
+    ? 'verified'
+    : 'unknown';
+  return {
+    name: def.displayName,
+    provider: def.provider,
+    category: def.category,
+    identity,
+  };
 }
 
 /**
@@ -763,7 +800,16 @@ export function resolveCanonical(data: IntelVisitorResponse | null): CanonicalVi
     clientClaimed: asRecord(env?.client_claimed) ?? {},
     reconciledDisplay: asRecord(env?.reconciled_display) ?? {},
     // Additive mirrors — no recomputation, only pass-through from the one canonical axes.
-    bot_info: automation?.bot_info ?? null,
+    bot_info:
+      automation?.bot_info ??
+      radarBotInfoFor(automation?.verifiedAgentId, automation?.aiAgent?.agentId, {
+        bot_info: automation?.bot_info ?? null,
+        aiAgent: automation?.aiAgent ?? null,
+        verifiedAgentId: automation?.verifiedAgentId ?? null,
+        wba_status,
+        official_bot_feed_match,
+      }) ??
+      null,
     aiAgent: automation?.aiAgent ?? null,
     verifiedAgentId: automation?.verifiedAgentId ?? null,
     signatureStatus: automation?.signatureStatus,

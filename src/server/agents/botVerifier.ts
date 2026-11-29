@@ -2,17 +2,30 @@
  * Bot-verdict composition facade — pure function, ZERO imports (Workers safe).
  *
  * Composes the four independent evidence sources of the intel pipeline into a
- * single verdict, in strict precedence order:
+ * single verdict, in STRICT four-tier identity-proof precedence:
  *
+ *   crypto_wba_signed > official_ip_feed > cf_edge_verified > declared_ua_claim
+ *
+ *   F  A failed / forged WBA signature (`wbaProofStatus` invalid/spoofed/…) is an
+ *      authoritative fail-closed spoof. It runs BEFORE every good rung and can never be
+ *      overridden by an IP feed, an edge value or a directory claim.
  *   0. WBA signature verified + `signed` identity + assistant/agent category
  *      → good / signed-agent (`bot:'good'`, `identity:'signed'`, `confidence:'high'`).
+ *      Publication stays exactly ['signed-agent'] — zero automation/escalation reasons.
  *   1. RFC 9421 Web Bot Auth signature verified      → good / verified-agent.
+ *   1.5 Official operator IP feed matched the connecting IP (`officialIpFeedVerified`)
+ *      → good / official-ip-feed, with a NARROW reason id (no probe leakage).
+ *   1.6 MAC-sealed Cloudflare edge category (`verifiedBotCategory`), mapped
+ *      "AI Crawler"→ai_training, "AI Search"→ai_search, "AI Assistant"→ai_assistant
+ *      → good with the mapped category as its narrow reason id. Only trusted edge values
+ *      may reach this rung, and only when no WBA signature failed.
  *   2. Directory identity explicitly 'spoofed'       → bad / spoofed-impersonation.
  *   3. Directory detected (verified or signed)       → good / agent identity.
- *   3.5 Explicit named crawler / AI-agent UA claim with NO valid signature AND an
- *       out-of-list IP (no official CIDR / FCrDNS proof) → bad / spoofed-impersonation.
- *       A UA-only claim cannot mint a verified identity; NEUTRAL + out-of-list is only
- *       an inconclusive "unverified" result for non-crawler UAs. Signed-good still wins.
+ *   3.5 Explicit named crawler / AI-agent UA claim (`declared_ua_claim` / raw UA) with
+ *       NO valid signature AND an out-of-list IP (no official CIDR / FCrDNS proof)
+ *       → bad / spoofed-impersonation. LOWEST proof tier: a UA-only claim cannot mint a
+ *       verified identity. NEUTRAL + out-of-list is only an inconclusive "unverified"
+ *       result for non-crawler UAs. Every stronger proof rung above still wins.
  *   4. Client probe 'agent' + corroborated automation → bad / automated-runtime.
  *      A bare `cdp.*` bridge is `developer_tools` (weight 0) and CANNOT escalate.
  *   5. Client probe 'agent' with weak reasons only   → not_detected / suspected-automation.
@@ -147,6 +160,31 @@ export interface BotVerdictInput {
    * means unverified — not proven malicious — and stays inconclusive below.
    */
   ipInKnownBotCidr?: boolean;
+  /**
+   * TIER 1 — the connecting IP matched an EXACT prefix published by an official operator feed
+   * (OpenAI / Google / Anthropic / Perplexity / …). This is a distinct proof input and is
+   * deliberately NOT derived from `ipInKnownBotCidr`: that legacy flag also carries signature
+   * and FCrDNS attribution and must not mint an independent identity rung.
+   */
+  officialIpFeedVerified?: boolean;
+  /**
+   * TIER 2 — Cloudflare's `request.cf.verifiedBotCategory` read from the MAC-sealed, HMAC-
+   * verified `x-intel-edge-geo` envelope. The caller MUST gate this on `trusted === true`;
+   * unsigned / hint lookalikes are never accepted here. Accepted values are the sealed
+   * "AI Crawler" / "AI Search" / "AI Assistant" categories, mapped to the canonical taxonomy.
+   */
+  verifiedBotCategory?: string | null;
+  /**
+   * TIER 0 — WBA proof status published by the verifier (`verified` | `invalid` | `spoofed` | …).
+   * A failed / forged signature fails closed as a spoofed identity and outranks EVERY good
+   * rung, including the feed and sealed-edge rungs below.
+   */
+  wbaProofStatus?: string | null;
+  /**
+   * TIER 3 — lowest proof tier: the raw User-Agent explicitly claims a named verified bot
+   * (Googlebot / GPTBot / ClaudeBot / …). A claim alone can only be spoofed, never good.
+   */
+  declaredUaClaim?: boolean;
   /** User-agent matches a known bot / crawler pattern. */
   uaLooksLikeBot?: boolean;
   /**
@@ -628,6 +666,89 @@ function isWbaValid(wba: BotVerifierWebBotAuth): boolean {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Four-tier identity-proof helpers                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Good reason ids minted by a first-party proof rung (not by a UA claim). */
+export const OFFICIAL_IP_FEED_REASON_ID = 'official-ip-feed';
+const CF_EDGE_VERIFIED_CATEGORIES: ReadonlySet<string> = new Set([
+  'ai_training',
+  'ai_search',
+  'ai_assistant',
+]);
+const VERIFIED_PROOF_REASON_IDS: ReadonlySet<string> = new Set([
+  'verified-agent',
+  OFFICIAL_IP_FEED_REASON_ID,
+  ...CF_EDGE_VERIFIED_CATEGORIES,
+]);
+
+/**
+ * Statuses that mean a signature WAS presented but verification failed. `absent` and
+ * `unavailable` are NEUTRAL (no usable signature was supplied) and simply fall through to the
+ * weaker rungs. A failed signature is the opposite — it is an impersonation attempt and must
+ * fail closed as a spoof before every good rung.
+ */
+const FAILED_WBA_PROOF_STATUSES: ReadonlySet<string> = new Set([
+  'invalid',
+  'spoofed',
+  'forged',
+  'tampered',
+  'unknown_signer',
+  'expired',
+  'unsupported',
+  'bad_signature',
+  'signature_invalid',
+]);
+
+/** True only when a WBA signature was presented and FAILED / was forged. */
+export function isFailedWbaProof(status: unknown): boolean {
+  return FAILED_WBA_PROOF_STATUSES.has(proofString(status));
+}
+
+/**
+ * Caller-facing fail-closed gate. `wbaProofStatus` is the explicit new input, but callers may
+ * publish the same authoritative INVALID / forged outcome through the WBA proof object's own
+ * tri-state fields. Both spellings are checked so a failed signature can never slip into a
+ * weaker rung simply because the caller omitted one alias. NEUTRAL (`absent` / `unavailable`,
+ * expressed as `neutral` in the tri-state fields) is deliberately NOT a failure and still
+ * falls through to the IP / UA inconclusive rungs.
+ */
+function hasFailedWbaProof(input: BotVerdictInput): boolean {
+  if (isFailedWbaProof(input.wbaProofStatus)) return true;
+  const wba = input.webBotAuth ?? {};
+  return (
+    isFailedWbaProof(wba.outcome) ||
+    isFailedWbaProof(wba.result) ||
+    isFailedWbaProof(wba.status) ||
+    isFailedWbaProof(wba.invalidReason)
+  );
+}
+
+/**
+ * Cloudflare `request.cf.verifiedBotCategory` → canonical agent category. Only the three
+ * sealed categories below can corroborate a good verdict; anything else (including an
+ * empty / unsigned / unknown value) is ignored. Callers MUST gate the value on MAC trust.
+ */
+export function mapVerifiedBotCategory(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const key = value.trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  switch (key) {
+    case 'ai crawler':
+    case 'ai crawler bot':
+    case 'aicrawler':
+      return 'ai_training';
+    case 'ai search':
+    case 'aisearch':
+      return 'ai_search';
+    case 'ai assistant':
+    case 'aiassistant':
+      return 'ai_assistant';
+    default:
+      return null;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Explicit verified-bot claim detection                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -713,7 +834,7 @@ export function composeBotVerdict(input: BotVerdictInput): BotVerdict {
         ? 'spoofed'
         : core.reason === 'signed-agent'
           ? 'signed'
-          : core.reason === 'verified-agent'
+          : VERIFIED_PROOF_REASON_IDS.has(core.reason)
             ? 'verified'
             : explicitIdentity ?? reasonIdentity,
     confidence: confidenceForReason(core.reason),
@@ -766,12 +887,38 @@ function composeBotVerdictCore(input: BotVerdictInput): BotVerdictCore {
   const allProbeReasons = [...probeReasons, ...stealthReasons, ...activeInspectionReasons];
   const effectiveProbeVerdict = probeVerdict === 'agent' || stealthDetected ? 'agent' : probeVerdict;
 
-  /* 0 — Signed good agent. RS-E decision order: a VALID WBA signature plus signed identity
-   *     (or its published proof fields) plus an assistant/agent category wins BEFORE every
-   *     bad rung — including a spoofed directory claim and corroborated hard automation.
-   *     Automation is expected for verified agents and cannot disqualify signed good; the
-   *     published reason_ids are exactly ['signed-agent'] so ZERO stealth automation reasons
-   *     escape this rung. Only a crypto/anchor failure can fall through to the probe ladder. */
+  /* F — Fail-closed identity proof. A WBA signature that was PRESENTED but FAILED (or was
+   *     forged) is an impersonation attempt, not an inconclusive signal. It runs BEFORE rung 0
+   *     and before the official-ip-feed, cf_edge_verified, IP/UA and automation rungs, so no
+   *     weaker proof source can rescue it — an out-of-list IP (`ipInKnownBotCidr`) is irrelevant
+   *     here. NEUTRAL signatures fall through normally. The existing spoofed-impersonation reason
+   *     is reused verbatim (identity:'spoofed', bot:'bad'), and publication is NARROW: only that
+   *     reason id, so zero automation / escalation ids escape from the probe channel. */
+  const wbaProofFailed = hasFailedWbaProof(input);
+  if (wbaProofFailed) {
+    return {
+      verdict: 'bad',
+      reason: 'spoofed-impersonation',
+      reason_ids: ['spoofed-impersonation'],
+      agent_verdict:
+        webBotAuth.bot_id ||
+        webBotAuth.agentId ||
+        webBotAuth.operator ||
+        directory.bot_id ||
+        directory.operator ||
+        null,
+      verified: false,
+      severity: 'high',
+    };
+  }
+
+  /* 0 — Signed good agent (crypto_wba_signed, highest GOOD rung). RS-E decision order: a VALID
+   *     WBA signature plus signed identity (or its published proof fields) plus an
+   *     assistant/agent category wins BEFORE every bad rung — including a spoofed directory
+   *     claim and corroborated hard automation. Rung F above already rejected a FAILED WBA
+   *     signature, so this rung stays authoritative. Automation is expected for verified
+   *     agents and cannot disqualify signed good; the published reason_ids are exactly
+   *     ['signed-agent'] so ZERO stealth automation reasons escape this rung. */
   const signedProof = hasSignedProof(webBotAuth);
   const signedWba =
     isWbaValid(webBotAuth) &&
@@ -811,6 +958,48 @@ function composeBotVerdictCore(input: BotVerdictInput): BotVerdictCore {
     };
   }
 
+  /* 1.5 — official_ip_feed. An exact official operator CIDR match is first-party proof of a
+   *       legitimate crawler and outranks a directory spoof claim or any UA-only assertion.
+   *       Narrow publication: the single proof reason id, NO probe/stealth reasons leak. */
+  if (input.officialIpFeedVerified === true) {
+    return {
+      verdict: 'good',
+      reason: OFFICIAL_IP_FEED_REASON_ID,
+      reason_ids: [OFFICIAL_IP_FEED_REASON_ID],
+      agent_verdict:
+        webBotAuth.bot_id ||
+        webBotAuth.agentId ||
+        webBotAuth.operator ||
+        directory.bot_id ||
+        directory.operator ||
+        null,
+      verified: true,
+      severity: 'none',
+    };
+  }
+
+  /* 1.6 — cf_edge_verified. The caller passes ONLY a MAC-sealed (`trusted === true`)
+   *       request.cf.verifiedBotCategory value. Map the Cloudflare label onto the canonical
+   *       category taxonomy; the mapped category is the narrow reason id. A failed WBA
+   *       signature was already rejected by rung F, so this rung can only CORROBORATE good. */
+  const cfEdgeVerifiedCategory = mapVerifiedBotCategory(input.verifiedBotCategory);
+  if (cfEdgeVerifiedCategory !== null) {
+    return {
+      verdict: 'good',
+      reason: cfEdgeVerifiedCategory,
+      reason_ids: [cfEdgeVerifiedCategory],
+      agent_verdict:
+        webBotAuth.bot_id ||
+        webBotAuth.agentId ||
+        webBotAuth.operator ||
+        directory.bot_id ||
+        directory.operator ||
+        null,
+      verified: true,
+      severity: 'none',
+    };
+  }
+
   /* 2 — Directory says the identity is forged. */
   if (directoryStatus === 'spoofed') {
     return {
@@ -835,15 +1024,16 @@ function composeBotVerdictCore(input: BotVerdictInput): BotVerdictCore {
     };
   }
 
-  /* 3.5 — Spoofed verified-bot identity. An explicit named crawler / AI-agent claim
+  /* 3.5 — declared_ua_claim (LOWEST proof tier). An explicit named crawler / AI-agent claim
    *       with NO valid signature (INVALID or NEUTRAL) AND an out-of-list IP (no official
-   *       CIDR / FCrDNS proof) is an impersonation, not an inconclusive claim. Signed-good
-   *       (steps 0/1) and a genuine directory verification (step 3) still win. NEUTRAL +
-   *       out-of-list stays "unverified" only when there is no crawler claim at all. */
+   *       CIDR / FCrDNS proof) is an impersonation, not an inconclusive claim. Every stronger
+   *       proof rung (F/0/1/1.5/1.6 and a genuine directory verification at step 3) already
+   *       returned above. NEUTRAL + out-of-list stays "unverified" only when there is no
+   *       crawler claim at all. */
   if (
     !isWbaValid(webBotAuth) &&
     input.ipInKnownBotCidr !== true &&
-    claimsOfficialBotIdentity(input)
+    (input.declaredUaClaim === true || claimsOfficialBotIdentity(input))
   ) {
     return {
       verdict: 'bad',
@@ -952,6 +1142,10 @@ function identityForReason(reason: string): BotIdentity {
 function confidenceForReason(reason: string): BotConfidence {
   switch (reason) {
     case 'verified-agent':
+    case OFFICIAL_IP_FEED_REASON_ID:
+    case 'ai_training':
+    case 'ai_search':
+    case 'ai_assistant':
     case 'signed-agent':
     case 'spoofed-impersonation':
     case 'automated-runtime':

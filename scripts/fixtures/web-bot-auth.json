@@ -112,10 +112,70 @@
       "input": "sig1=(\"@authority\" \"signature-agent\");created=1618884480;expires=1618884600;keyid=\"kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4€\";alg=\"ed25519\";tag=\"web-bot-auth\""
     },
     {
+      "id": "invalid-parameterized-agent-member",
+      "expect": "INVALID",
+      "reason": "invalid_signature_agent",
+      "rawAgent": "g=\"https://agent.example\";foo=1"
+    },
+    {
+      "id": "invalid-signature-agent-not-covered",
+      "expect": "INVALID",
+      "reason": "missing_covered_component",
+      "input": "sig1=(\"@authority\");created=1618884480;expires=1618884600;keyid=\"kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k\";alg=\"ed25519\";tag=\"web-bot-auth\""
+    },
+    {
       "id": "neutral-directory-unavailable",
       "expect": "NEUTRAL",
       "reason": "directory_fetch_failed",
       "fetchFails": true
     }
-  ]
+  ],
+  "radar": {
+    "domainSigner": {
+      "agentId": "radar_vector_agent",
+      "operator": "Agent Example",
+      "trustScope": "domain_well_known",
+      "canonicalAgentUri": "https://agent.example",
+      "directoryUrl": "https://agent.example/.well-known/http-message-signatures-directory",
+      "directoryHosts": ["agent.example"],
+      "category": "ai_agent",
+      "keys": [
+        {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+          "kid": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+          "jkt": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+          "alg": "EdDSA"
+        }
+      ]
+    },
+    "exactSigner": {
+      "agentId": "radar_exact_agent",
+      "operator": "Agent Example",
+      "trustScope": "exact_uri",
+      "canonicalAgentUri": "https://agent.example/agents/radar",
+      "directoryUrl": "https://agent.example/agents/radar",
+      "directoryHosts": [],
+      "category": "ai_agent",
+      "keys": [
+        {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+          "kid": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+          "jkt": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+          "alg": "EdDSA"
+        }
+      ]
+    },
+    "siblingAgentUri": "https://agent.example/agents/other",
+    "formats": {
+      "bare": "\"https://agent.example\"",
+      "dictionaryG": "g=\"https://agent.example\"",
+      "wellKnownUri": "\"https://agent.example/.well-known/http-message-signatures-directory\"",
+      "pathUri": "\"https://agent.example/agents/radar\"",
+      "parameterized": "g=\"https://agent.example\";foo=1"
+    }
+  }
 }

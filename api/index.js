@@ -601,6 +601,7 @@ function unverifiedEdgeGeo() {
     asnNetwork: "",
     netFlags: null,
     netFlagsSources: "",
+    verifiedBotCategory: "",
     isTorNetwork: false,
     trusted: false,
     source: "unverified"
@@ -669,6 +670,9 @@ function readEdgeGeoHeaders(headers, verify) {
         isTorNetwork: isTorNetwork2,
         netFlags,
         netFlagsSources: payloadText(payload, "netFlagsSources"),
+        // Sealed bot category is surfaced only from a MAC-accepted payload; a hint's copy
+        // is never surfaced, so no unauthenticated caller can assert a bot verdict.
+        verifiedBotCategory: trusted ? payloadText(payload, "verifiedBotCategory") : "",
         trusted,
         source: trusted ? "cloudflare" : "hint"
       };
@@ -746,6 +750,8 @@ function readEdgeGeoHeaders(headers, verify) {
     // net-intel table — only the Worker's sealed payload does. Honest null here.
     netFlags: null,
     netFlagsSources: "",
+    // Raw platform headers never carry a sealed bot category — no value is invented here.
+    verifiedBotCategory: "",
     // Raw platform headers are unauthenticated here: exposed as evidence only, never trusted.
     trusted: false,
     source
@@ -1158,6 +1164,10 @@ function timezoneMismatchContext(browserTz, ipTz) {
   const mismatch = canonicalBrowser !== null && canonicalIp !== null && canonicalBrowser.toLowerCase() !== canonicalIp.toLowerCase();
   return { mismatch, canonicalBrowser, canonicalIp };
 }
+
+// src/lib/radarWbaSigners.ts
+var RADAR_WBA_SIGNERS = [];
+var RADAR_AGENT_META = [];
 
 // src/lib/agentRegistry.ts
 var DAY = 864e5;
@@ -2120,9 +2130,58 @@ var REGISTRY_LITERAL = [
   }
 ];
 var AGENT_REGISTRY = REGISTRY_LITERAL;
-var AGENT_BY_ID = Object.fromEntries(
-  AGENT_REGISTRY.map((agent) => [agent.id, agent])
+var CANONICAL_CATEGORIES = [
+  "search_crawler",
+  "link_preview",
+  "archiver",
+  "ai_crawler",
+  "ai_search",
+  "ai_assistant",
+  "ai_agent",
+  "ai_browser",
+  "browser_automation",
+  "autonomous_agent",
+  "spoofed",
+  "policy_token"
+];
+function radarKindBadge(kind) {
+  return typeof kind === "string" && /\bagent\b/i.test(kind) ? "AGENT" : "BOT";
+}
+function radarCategory(meta) {
+  const category = meta.canonicalCategory;
+  if (CANONICAL_CATEGORIES.includes(category)) return category;
+  return radarKindBadge(meta.kind) === "AGENT" ? "ai_agent" : "autonomous_agent";
+}
+var PINNED_AGENT_IDS = new Set(AGENT_REGISTRY.map((agent) => agent.id));
+var RADAR_FALLBACKS = RADAR_AGENT_META.filter(
+  (meta) => Boolean(meta && typeof meta.id === "string" && meta.id && !PINNED_AGENT_IDS.has(meta.id))
+).map((meta) => {
+  const kind = radarKindBadge(meta.kind);
+  const category = radarCategory(meta);
+  return {
+    def: {
+      id: meta.id,
+      displayName: meta.name || meta.id,
+      provider: meta.operator || "Unknown",
+      category,
+      bucket: "none",
+      // Lookup-only records: ranked after every pinned agent and never UA-matched (`which: []`).
+      rank: 950,
+      which: [],
+      minProofForVerified: "ua_claim",
+      executionMode: meta.category || void 0
+    },
+    kind,
+    category
+  };
+});
+var RADAR_FALLBACK_BY_ID = new Map(
+  RADAR_FALLBACKS.map((entry) => [entry.def.id, entry])
 );
+var AGENT_BY_ID = Object.fromEntries([
+  ...AGENT_REGISTRY.map((agent) => [agent.id, agent]),
+  ...RADAR_FALLBACKS.map((entry) => [entry.def.id, entry.def])
+]);
 var GOOD_BOT_UA_RULES = AGENT_REGISTRY.flatMap((agent) => {
   if (!agent.ua?.requireNetworkMatch) return [];
   return agent.ua.patterns.map((pattern) => ({
@@ -2239,10 +2298,34 @@ function isPolicyToken(ua) {
   }
   return false;
 }
+function displayField(record, keys) {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function radarDisplayFor(agent) {
+  const known = RADAR_FALLBACK_BY_ID.get(agent.id);
+  if (known) return known;
+  const record = agent;
+  const kind = displayField(record, ["kind", "agentType"]);
+  const canonicalCategory = displayField(record, ["canonicalCategory"]);
+  if (!kind && !canonicalCategory) return null;
+  const kindBadge = radarKindBadge(kind);
+  const category = CANONICAL_CATEGORIES.includes(canonicalCategory) ? canonicalCategory : kindBadge === "AGENT" ? "ai_agent" : "autonomous_agent";
+  return { def: agent, kind: kindBadge, category };
+}
 function displayFor(agent, identity) {
   const badge = identity === "verified" ? "Verified" : identity === "signed" ? "Signed" : identity === "spoofed" ? "Spoofed" : "Unverified";
-  const name = agent.displayName;
-  const provider = agent.provider;
+  const record = agent;
+  const name = agent.displayName || displayField(record, ["name", "agentName"]) || agent.id;
+  const provider = agent.provider || displayField(record, ["operator", "organization", "vendor"]);
+  const radar = radarDisplayFor(agent);
+  if (radar) {
+    const label2 = [badge, radar.kind, name, provider, radar.category].filter(Boolean).join(" \xB7 ");
+    return { badge, name, provider, label: label2 };
+  }
   const label = provider ? `${badge} \xB7 ${name} \xB7 ${provider}` : `${badge} \xB7 ${name}`;
   return { badge, name, provider, label };
 }
@@ -2872,6 +2955,54 @@ function isWbaValid(wba) {
   if (status === "invalid" || status === "neutral") return false;
   return wba.verified === true;
 }
+var OFFICIAL_IP_FEED_REASON_ID = "official-ip-feed";
+var CF_EDGE_VERIFIED_CATEGORIES = /* @__PURE__ */ new Set([
+  "ai_training",
+  "ai_search",
+  "ai_assistant"
+]);
+var VERIFIED_PROOF_REASON_IDS = /* @__PURE__ */ new Set([
+  "verified-agent",
+  OFFICIAL_IP_FEED_REASON_ID,
+  ...CF_EDGE_VERIFIED_CATEGORIES
+]);
+var FAILED_WBA_PROOF_STATUSES = /* @__PURE__ */ new Set([
+  "invalid",
+  "spoofed",
+  "forged",
+  "tampered",
+  "unknown_signer",
+  "expired",
+  "unsupported",
+  "bad_signature",
+  "signature_invalid"
+]);
+function isFailedWbaProof(status) {
+  return FAILED_WBA_PROOF_STATUSES.has(proofString(status));
+}
+function hasFailedWbaProof(input) {
+  if (isFailedWbaProof(input.wbaProofStatus)) return true;
+  const wba = input.webBotAuth ?? {};
+  return isFailedWbaProof(wba.outcome) || isFailedWbaProof(wba.result) || isFailedWbaProof(wba.status) || isFailedWbaProof(wba.invalidReason);
+}
+function mapVerifiedBotCategory(value) {
+  if (typeof value !== "string") return null;
+  const key = value.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  switch (key) {
+    case "ai crawler":
+    case "ai crawler bot":
+    case "aicrawler":
+      return "ai_training";
+    case "ai search":
+    case "aisearch":
+      return "ai_search";
+    case "ai assistant":
+    case "aiassistant":
+      return "ai_assistant";
+    default:
+      return null;
+  }
+}
 var CLAIMED_OFFICIAL_BOT_PATTERN = /googlebot|googleother|google-inspectiontool|gptbot|chatgpt-user|oai-searchbot|claudebot|claude-user|claude-searchbot|perplexitybot|perplexity-user|ccbot|bingbot|applebot|meta-externalagent|grokbot|bedrockagentcore|mistralai[_-]?user|manus-user/i;
 var CLAIMED_BOT_CATEGORIES = /* @__PURE__ */ new Set([
   "ai_crawler",
@@ -2919,7 +3050,7 @@ function composeBotVerdict(input) {
     // or 'verified' claim must never downgrade identity='spoofed'. A signed-good core result
     // is equally authoritative for its own reason: identity MUST be 'signed' even when an
     // upstream claim says 'verified' or 'unknown' (RS-E signed-good precedence / parity).
-    identity: reasonIdentity === "spoofed" ? "spoofed" : core.reason === "signed-agent" ? "signed" : core.reason === "verified-agent" ? "verified" : explicitIdentity ?? reasonIdentity,
+    identity: reasonIdentity === "spoofed" ? "spoofed" : core.reason === "signed-agent" ? "signed" : VERIFIED_PROOF_REASON_IDS.has(core.reason) ? "verified" : explicitIdentity ?? reasonIdentity,
     confidence: confidenceForReason(core.reason)
   };
 }
@@ -2951,6 +3082,17 @@ function composeBotVerdictCore(input) {
   const activeInspectionReasons = input.activeCdpInspection === true ? [ACTIVE_CDP_INSPECTION_REASON_ID] : [];
   const allProbeReasons = [...probeReasons, ...stealthReasons, ...activeInspectionReasons];
   const effectiveProbeVerdict = probeVerdict === "agent" || stealthDetected ? "agent" : probeVerdict;
+  const wbaProofFailed = hasFailedWbaProof(input);
+  if (wbaProofFailed) {
+    return {
+      verdict: "bad",
+      reason: "spoofed-impersonation",
+      reason_ids: ["spoofed-impersonation"],
+      agent_verdict: webBotAuth.bot_id || webBotAuth.agentId || webBotAuth.operator || directory.bot_id || directory.operator || null,
+      verified: false,
+      severity: "high"
+    };
+  }
   const signedProof = hasSignedProof(webBotAuth);
   const signedWba = isWbaValid(webBotAuth) && (signedProof || hasSignedIdentity([webBotAuth.identity, webBotAuth.status]) || hasSignedIdentity([directory.identity, directory.status, directory.signed === true ? "signed" : null]));
   if (signedWba && (signedProof || isAssistantOrAgentCategory([webBotAuth.category, directory.category, input.category]))) {
@@ -2969,6 +3111,27 @@ function composeBotVerdictCore(input) {
       reason: "verified-agent",
       reason_ids: ["verified-agent"],
       agent_verdict: webBotAuth.bot_id || webBotAuth.operator || "verified-agent",
+      verified: true,
+      severity: "none"
+    };
+  }
+  if (input.officialIpFeedVerified === true) {
+    return {
+      verdict: "good",
+      reason: OFFICIAL_IP_FEED_REASON_ID,
+      reason_ids: [OFFICIAL_IP_FEED_REASON_ID],
+      agent_verdict: webBotAuth.bot_id || webBotAuth.agentId || webBotAuth.operator || directory.bot_id || directory.operator || null,
+      verified: true,
+      severity: "none"
+    };
+  }
+  const cfEdgeVerifiedCategory = mapVerifiedBotCategory(input.verifiedBotCategory);
+  if (cfEdgeVerifiedCategory !== null) {
+    return {
+      verdict: "good",
+      reason: cfEdgeVerifiedCategory,
+      reason_ids: [cfEdgeVerifiedCategory],
+      agent_verdict: webBotAuth.bot_id || webBotAuth.agentId || webBotAuth.operator || directory.bot_id || directory.operator || null,
       verified: true,
       severity: "none"
     };
@@ -2993,7 +3156,7 @@ function composeBotVerdictCore(input) {
       severity: "none"
     };
   }
-  if (!isWbaValid(webBotAuth) && input.ipInKnownBotCidr !== true && claimsOfficialBotIdentity(input)) {
+  if (!isWbaValid(webBotAuth) && input.ipInKnownBotCidr !== true && (input.declaredUaClaim === true || claimsOfficialBotIdentity(input))) {
     return {
       verdict: "bad",
       reason: "spoofed-impersonation",
@@ -3081,6 +3244,10 @@ function identityForReason(reason) {
 function confidenceForReason(reason) {
   switch (reason) {
     case "verified-agent":
+    case OFFICIAL_IP_FEED_REASON_ID:
+    case "ai_training":
+    case "ai_search":
+    case "ai_assistant":
     case "signed-agent":
     case "spoofed-impersonation":
     case "automated-runtime":
@@ -14309,6 +14476,7 @@ var PINNED_PREFIXES = {
 var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 var WELL_KNOWN_SUFFIX = "/.well-known/http-message-signatures-directory";
 var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["created", "expires", "keyid", "tag", "alg"]);
+var LABEL_RE = /^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/;
 function isAscii(value) {
   return !/[^\x00-\x7F]/.test(value);
 }
@@ -14409,46 +14577,229 @@ function validHttpsUrl(raw) {
     return false;
   }
 }
-function parseAgent(rawAgent) {
-  const none = { agentUrl: null, agentComponentValue: null, agentForm: null, error: null };
-  if (rawAgent === void 0 || rawAgent === null) return none;
+function parseAgentSet(rawAgent) {
+  const empty = { text: null, legacy: null, members: /* @__PURE__ */ new Map(), ignored: /* @__PURE__ */ new Set(), error: null };
+  if (rawAgent === void 0 || rawAgent === null) return empty;
   const head = headerText(rawAgent);
-  if (head === "__DUPLICATE__") return { ...none, error: "duplicate_signature_agent" };
+  if (head === "__DUPLICATE__") return { ...empty, error: "duplicate_signature_agent" };
   const text = (head ?? "").trim();
-  if (!text) return { ...none, error: "missing_signature_agent" };
-  let url = null;
-  let form = "legacy";
+  if (!text) return { ...empty, text, error: "missing_signature_agent" };
   if (text.startsWith('"') && text.endsWith('"')) {
     const matches = text.match(/"(?:[^"\\]|\\.)*"/g) ?? [];
     if (matches.length !== 1 || matches[0] !== text) {
-      return { ...none, error: "ambiguous_signature_agent" };
+      return { ...empty, text, error: "ambiguous_signature_agent" };
     }
-    url = unquote3(text);
-    if (url === null) return { ...none, error: "invalid_signature_agent" };
-  } else {
+    return { ...empty, text, legacy: text };
+  }
+  if (validHttpsUrl(text)) return { ...empty, text, legacy: text };
+  const members = /* @__PURE__ */ new Map();
+  const ignored = /* @__PURE__ */ new Set();
+  for (const member of splitTopLevel(text, ",")) {
+    const eq = member.indexOf("=");
+    if (eq <= 0) continue;
+    const name = member.slice(0, eq).trim();
+    if (!LABEL_RE.test(name)) continue;
+    const rest = member.slice(eq + 1).trim();
+    if (splitTopLevel(rest, ";").length !== 1) {
+      ignored.add(name);
+      continue;
+    }
+    members.set(name, rest);
+  }
+  if (members.size === 0 && ignored.size === 0) return { ...empty, text, error: "invalid_signature_agent" };
+  return { text, legacy: null, members, ignored, error: null };
+}
+function resolveAgent(set, key) {
+  const none = { agentUrl: null, agentComponentValue: null, agentForm: null, error: null };
+  if (set.error) return { ...none, error: set.error };
+  const text = set.text;
+  let raw = null;
+  let form = "legacy";
+  let keyed = false;
+  if (key && set.ignored.has(key)) return { ...none, error: "invalid_signature_agent" };
+  if (key && set.members.has(key)) {
+    raw = set.members.get(key);
     form = "dictionary";
-    const members = splitTopLevel(text, ",");
-    for (const member of members) {
-      const eq = member.indexOf("=");
-      if (eq <= 0) continue;
-      const firstValue = splitTopLevel(member.slice(eq + 1).trim(), ";")[0] ?? "";
-      const candidate = unquote3(firstValue);
-      if (candidate !== null && validHttpsUrl(candidate)) {
-        url = candidate;
+    keyed = true;
+  } else if (set.legacy !== null) {
+    raw = set.legacy;
+    form = "legacy";
+  } else if (set.members.size === 1) {
+    raw = Array.from(set.members.values())[0];
+    form = "dictionary";
+  } else {
+    return { ...none, error: "invalid_signature_agent" };
+  }
+  const candidate = unquote3(raw) ?? (validHttpsUrl(raw) ? raw : null);
+  if (candidate === null || !validHttpsUrl(candidate)) {
+    return { ...none, error: "invalid_signature_agent_url" };
+  }
+  return {
+    agentUrl: candidate,
+    agentComponentValue: keyed ? raw : text,
+    agentForm: form,
+    error: null
+  };
+}
+function parseCovered(text) {
+  const names = [];
+  const raws = [];
+  let keyParam = null;
+  let i = 0;
+  const fail = () => ({ names, raws, keyParam, error: "invalid_covered_component" });
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    if (text[i] !== '"') return fail();
+    const start = i;
+    i++;
+    let name = "";
+    let closed = false;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "\\") {
+        if (i + 1 >= text.length) break;
+        name += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        closed = true;
         break;
       }
+      name += ch;
+      i++;
     }
-    if (url === null) return { ...none, error: "invalid_signature_agent" };
+    if (!closed || !name || !isAscii(name)) return fail();
+    let raw = text.slice(start, i);
+    while (i < text.length) {
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (i >= text.length || text[i] !== ";") break;
+      const pstart = i;
+      i++;
+      while (i < text.length && /\s/.test(text[i])) i++;
+      const ps = i;
+      while (i < text.length && /[A-Za-z0-9_!#$%&'*+.^_`|~-]/.test(text[i])) i++;
+      const pname = text.slice(ps, i);
+      if (!pname) return fail();
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (i >= text.length || text[i] !== "=") return fail();
+      i++;
+      while (i < text.length && /\s/.test(text[i])) i++;
+      let pval = "";
+      if (i < text.length && text[i] === '"') {
+        i++;
+        let pclosed = false;
+        while (i < text.length) {
+          const ch = text[i];
+          if (ch === "\\") {
+            pval += text[i + 1] ?? "";
+            i += 2;
+            continue;
+          }
+          if (ch === '"') {
+            i++;
+            pclosed = true;
+            break;
+          }
+          pval += ch;
+          i++;
+        }
+        if (!pclosed || !isAscii(pval)) return fail();
+      } else {
+        const vs = i;
+        while (i < text.length && /[A-Za-z0-9_!#$%&'*+.^_`|~:\/.-]/.test(text[i])) i++;
+        pval = text.slice(vs, i);
+        if (!pval || !isAscii(pval)) return fail();
+      }
+      raw += text.slice(pstart, i);
+      if (pname.toLowerCase() === "key" && name.toLowerCase() === "signature-agent") keyParam = pval;
+    }
+    const lowered = name.toLowerCase();
+    if (lowered === "@signature-params") return { names, raws, keyParam, error: "reserved_covered_component" };
+    if (names.includes(lowered)) return { names, raws, keyParam, error: "duplicate_covered_component" };
+    names.push(lowered);
+    raws.push(raw);
   }
-  if (!validHttpsUrl(url)) return { ...none, error: "invalid_signature_agent_url" };
-  return { agentUrl: url, agentComponentValue: text, agentForm: form, error: null };
+  if (names.length === 0) return fail();
+  return { names, raws, keyParam, error: null };
 }
-function parseSignatureHeaders(rawSignature, rawInput, rawAgent) {
+function parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent) {
+  const set = { present: false, members: [], error: null };
+  const sigHead = headerText(rawSignature);
+  const inHead = headerText(rawInput);
+  set.present = Boolean(sigHead && sigHead.trim() || inHead && inHead.trim());
+  if (!set.present) return set;
+  const agentSet = parseAgentSet(rawAgent);
+  if (sigHead === null || inHead === null) {
+    set.error = "missing_signature_header";
+    return set;
+  }
+  if (sigHead === "__DUPLICATE__" || inHead === "__DUPLICATE__") {
+    set.error = "duplicate_signature_header";
+    return set;
+  }
+  if (agentSet.error && rawAgent !== void 0 && rawAgent !== null) {
+    set.error = agentSet.error;
+    return set;
+  }
+  const sigByLabel = /* @__PURE__ */ new Map();
+  for (const part of splitTopLevel(sigHead.trim(), ",")) {
+    const sep = part.indexOf("=");
+    if (sep <= 0) {
+      set.error = "invalid_signature";
+      return set;
+    }
+    const label = part.slice(0, sep).trim();
+    if (!LABEL_RE.test(label)) {
+      set.error = "invalid_signature_label";
+      return set;
+    }
+    if (sigByLabel.has(label)) {
+      set.error = "duplicate_signature_label";
+      return set;
+    }
+    const value = part.slice(sep + 1).trim();
+    if (value.length < 2 || value[0] !== ":" || value[value.length - 1] !== ":") {
+      set.error = "signature_not_byte_sequence";
+      return set;
+    }
+    const bytes = base64ToBytes(value.slice(1, -1));
+    if (!bytes) {
+      set.error = "invalid_signature_base64";
+      return set;
+    }
+    sigByLabel.set(label, bytes);
+  }
+  if (sigByLabel.size === 0) {
+    set.error = "empty_signature";
+    return set;
+  }
+  const inputMembers = splitTopLevel(inHead.trim(), ",");
+  if (inputMembers.length === 0) {
+    set.error = "empty_signature_input";
+    return set;
+  }
+  const seenLabels = /* @__PURE__ */ new Set();
+  for (const member of inputMembers) {
+    const parsed = parseInputMember(member, agentSet, sigByLabel);
+    if (seenLabels.has(parsed.label ?? "")) {
+      set.error = "duplicate_signature_label";
+      return set;
+    }
+    if (parsed.label) seenLabels.add(parsed.label);
+    set.members.push(parsed);
+  }
+  return set;
+}
+function parseInputMember(member, agentSet, sigByLabel) {
   const parsed = {
-    present: false,
+    present: true,
     label: null,
     rawInputValue: null,
     covered: [],
+    coveredRaw: [],
     params: {},
     signatureBytes: null,
     agentUrl: null,
@@ -14456,39 +14807,13 @@ function parseSignatureHeaders(rawSignature, rawInput, rawAgent) {
     agentForm: null,
     error: null
   };
-  const sigHead = headerText(rawSignature);
-  const inHead = headerText(rawInput);
-  parsed.present = Boolean(sigHead && sigHead.trim() || inHead && inHead.trim());
-  if (!parsed.present) return parsed;
-  const agent = parseAgent(rawAgent);
-  parsed.agentUrl = agent.agentUrl;
-  parsed.agentComponentValue = agent.agentComponentValue;
-  parsed.agentForm = agent.agentForm;
-  if (sigHead === null || inHead === null) {
-    parsed.error = "missing_signature_header";
-    return parsed;
-  }
-  if (sigHead === "__DUPLICATE__" || inHead === "__DUPLICATE__") {
-    parsed.error = "duplicate_signature_header";
-    return parsed;
-  }
-  if (agent.error && rawAgent !== void 0 && rawAgent !== null) {
-    parsed.error = agent.error;
-    return parsed;
-  }
-  const inputMembers = splitTopLevel(inHead.trim(), ",");
-  if (inputMembers.length !== 1) {
-    parsed.error = inputMembers.length === 0 ? "empty_signature_input" : "duplicate_signature_label";
-    return parsed;
-  }
-  const member = inputMembers[0];
   const eq = member.indexOf("=");
   if (eq <= 0) {
     parsed.error = "invalid_signature_input";
     return parsed;
   }
   const label = member.slice(0, eq).trim();
-  if (!/^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/.test(label)) {
+  if (!LABEL_RE.test(label)) {
     parsed.error = "invalid_signature_label";
     return parsed;
   }
@@ -14504,36 +14829,11 @@ function parseSignatureHeaders(rawSignature, rawInput, rawAgent) {
     return parsed;
   }
   parsed.rawInputValue = value;
-  const coveredText = value.slice(1, close);
-  const tokenPattern = /"(?:[^"\\]|\\.)*"/g;
-  let cursor = 0;
-  let tokenMatch;
-  while ((tokenMatch = tokenPattern.exec(coveredText)) !== null) {
-    const token2 = tokenMatch[0];
-    const gap = coveredText.slice(cursor, tokenMatch.index);
-    if (gap.trim() !== "") {
-      parsed.error = "invalid_covered_component";
-      return parsed;
-    }
-    const name = unquote3(token2);
-    if (name === null || !name || !isAscii(name)) {
-      parsed.error = "invalid_covered_component";
-      return parsed;
-    }
-    const lowered = name.toLowerCase();
-    if (lowered === "@signature-params") {
-      parsed.error = "reserved_covered_component";
-      return parsed;
-    }
-    if (parsed.covered.includes(lowered)) {
-      parsed.error = "duplicate_covered_component";
-      return parsed;
-    }
-    parsed.covered.push(lowered);
-    cursor = tokenMatch.index + token2.length;
-  }
-  if (coveredText.slice(cursor).trim() !== "" || parsed.covered.length === 0) {
-    parsed.error = "invalid_covered_component";
+  const covered = parseCovered(value.slice(1, close));
+  parsed.covered = covered.names;
+  parsed.coveredRaw = covered.raws;
+  if (covered.error) {
+    parsed.error = covered.error;
     return parsed;
   }
   const tail = value.slice(close + 1).trim();
@@ -14574,45 +14874,62 @@ function parseSignatureHeaders(rawSignature, rawInput, rawAgent) {
       parsed.params[name] = decoded;
     }
   }
-  const sigMembers = splitTopLevel(sigHead.trim(), ",");
-  if (sigMembers.length !== 1) {
-    parsed.error = sigMembers.length === 0 ? "empty_signature" : "duplicate_signature_label";
-    return parsed;
+  if (agentSet.text !== null) {
+    const agent = resolveAgent(agentSet, covered.keyParam ?? label);
+    parsed.agentUrl = agent.agentUrl;
+    parsed.agentComponentValue = agent.agentComponentValue;
+    parsed.agentForm = agent.agentForm;
+    if (agent.error) {
+      parsed.error = agent.error;
+      return parsed;
+    }
   }
-  const sigPart = sigMembers[0];
-  const sep = sigPart.indexOf("=");
-  if (sep <= 0) {
-    parsed.error = "invalid_signature";
-    return parsed;
-  }
-  const sigLabel = sigPart.slice(0, sep).trim();
-  if (sigLabel !== label) {
-    parsed.error = "signature_label_mismatch";
-    return parsed;
-  }
-  const sigValue = sigPart.slice(sep + 1).trim();
-  if (sigValue.length < 2 || sigValue[0] !== ":" || sigValue[sigValue.length - 1] !== ":") {
-    parsed.error = "signature_not_byte_sequence";
-    return parsed;
-  }
-  const bytes = base64ToBytes(sigValue.slice(1, -1));
+  const bytes = sigByLabel.get(label);
   if (!bytes) {
-    parsed.error = "invalid_signature_base64";
+    parsed.error = "signature_label_mismatch";
     return parsed;
   }
   parsed.signatureBytes = bytes;
   return parsed;
+}
+function parseSignatureHeaders(rawSignature, rawInput, rawAgent) {
+  const parsed = {
+    present: false,
+    label: null,
+    rawInputValue: null,
+    covered: [],
+    coveredRaw: [],
+    params: {},
+    signatureBytes: null,
+    agentUrl: null,
+    agentComponentValue: null,
+    agentForm: null,
+    error: null
+  };
+  const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
+  parsed.present = set.present;
+  if (set.error) {
+    parsed.error = set.error;
+    return parsed;
+  }
+  if (set.members.length === 0) return parsed;
+  const first = set.members[0];
+  first.present = true;
+  return first;
 }
 function buildSignatureBase(input, components) {
   if (!input || !input.rawInputValue || input.covered.length === 0) return null;
   if (!components || typeof components !== "object") return null;
   if (!isAscii(input.rawInputValue)) return null;
   const lines = [];
-  for (const name of input.covered) {
+  for (let i = 0; i < input.covered.length; i++) {
+    const name = input.covered[i];
     if (!/^[a-z0-9@_-]+$/.test(name) || !isAscii(name)) return null;
     const value = components[name];
     if (value === void 0 || value === null || !isAscii(value) || /[\r\n]/.test(value)) return null;
-    lines.push(`"${name}": ${value}`);
+    const identifier = input.coveredRaw?.[i] ?? `"${name}"`;
+    if (!identifier || !isAscii(identifier) || /[\r\n]/.test(identifier)) return null;
+    lines.push(`${identifier}: ${value}`);
   }
   lines.push(`"@signature-params": ${input.rawInputValue}`);
   const base = lines.join("\n");
@@ -14638,7 +14955,10 @@ function enforcePolicy(parsed, nowMs) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(p.keyid)) return { ok: false, reason: "invalid_keyid_format" };
   if (!Number.isFinite(nowMs)) return { ok: false, reason: "invalid_now" };
   if (p.expires < p.created) return { ok: false, reason: "expires_before_created" };
+  if (p.expires - p.created > 300) return { ok: false, reason: "window_too_long" };
   const nowSec = Math.floor(nowMs / 1e3);
+  if (p.created > nowSec + 60) return { ok: false, reason: "created_in_future" };
+  if (p.expires < nowSec - 60) return { ok: false, reason: "expired" };
   if (!(p.created <= nowSec && nowSec <= p.expires)) return { ok: false, reason: "outside_validity_window" };
   if (!parsed.covered.includes("@authority") || !parsed.covered.includes("signature-agent")) {
     return { ok: false, reason: "missing_covered_component" };
@@ -14689,8 +15009,8 @@ function timeoutSignal(ms) {
   const timer = setTimeout(() => controller.abort(), ms);
   return { signal: controller.signal, cancel: () => clearTimeout(timer) };
 }
-function cacheKey(url, keyid) {
-  return `${url}\0${keyid}`;
+function cacheKey(scope, url, keyid) {
+  return `${scope}\0${url}\0${keyid}`;
 }
 function ttlFromCacheControl(header, nowMs) {
   const match = /(?:s-maxage|max-age)\s*=\s*"?(\d+)"?/i.exec(header ?? "");
@@ -14698,12 +15018,26 @@ function ttlFromCacheControl(header, nowMs) {
   const ttl = Number.isFinite(seconds) ? Math.min(864e5, Math.max(3e4, seconds * 1e3)) : 3e5;
   return nowMs + ttl;
 }
+function optionalFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
 function sanitizeJwk(raw) {
   if (!raw || typeof raw !== "object") return null;
   const record = raw;
   if (record.kty !== "OKP" || record.crv !== "Ed25519" || typeof record.x !== "string") return null;
   if (!xBytes(record.x)) return null;
-  return { kty: "OKP", crv: "Ed25519", x: record.x };
+  const jwk = { kty: "OKP", crv: "Ed25519", x: record.x };
+  if (typeof record.kid === "string" && record.kid) jwk.kid = record.kid;
+  const nbf = optionalFiniteNumber(record.nbf);
+  if (nbf !== void 0) jwk.nbf = nbf;
+  const exp = optionalFiniteNumber(record.exp);
+  if (exp !== void 0) jwk.exp = exp;
+  return jwk;
+}
+function keyTimeValid(jwk, nowSec) {
+  if (typeof jwk.nbf === "number" && jwk.nbf > nowSec) return false;
+  if (typeof jwk.exp === "number" && jwk.exp < nowSec) return false;
+  return true;
 }
 async function verifyEd25519(subtle, jwk, signature, base) {
   try {
@@ -14723,7 +15057,8 @@ async function verifyEd25519(subtle, jwk, signature, base) {
 }
 async function fetchDirectoryKey(url, keyid, opts) {
   const cache = opts.cache;
-  const ck = cacheKey(url, keyid);
+  const scope = opts.keyScope ?? "";
+  const ck = cacheKey(scope, url, keyid);
   const cached = cache?.get(ck);
   if (cached?.kind === "keys" && cached.expiresAtMs > opts.nowMs) {
     return { ok: true, jwk: cached.jwk, keySource: "cache" };
@@ -14758,10 +15093,12 @@ async function fetchDirectoryKey(url, keyid, opts) {
     if (!Array.isArray(keys)) throw new Error("invalid_directory_json");
     if (keys.length > opts.maxDirectoryKeys) throw new Error("too_many_directory_keys");
     const byKid = /* @__PURE__ */ new Map();
+    const nowSec = Math.floor(opts.nowMs / 1e3);
     for (const raw of keys) {
       const jwk = sanitizeJwk(raw);
-      if (!jwk) continue;
+      if (!jwk || !keyTimeValid(jwk, nowSec)) continue;
       byKid.set(await jwkThumbprint(jwk.x, opts.subtle), jwk);
+      if (jwk.kid) byKid.set(jwk.kid, jwk);
     }
     if (byKid.size === 0) throw new Error("no_valid_directory_keys");
     const dirSig = responseHeader(response.headers, "signature") ?? "";
@@ -14791,7 +15128,7 @@ async function fetchDirectoryKey(url, keyid, opts) {
     if (!possessed) throw new Error("directory_possession_proof_failed");
     const expiresAtMs = ttlFromCacheControl(responseHeader(response.headers, "cache-control"), opts.nowMs);
     for (const [kid, jwk] of byKid) {
-      cache?.set(cacheKey(url, kid), { kind: "keys", jwk, fetchedAtMs: opts.nowMs, expiresAtMs });
+      cache?.set(cacheKey(scope, url, kid), { kind: "keys", jwk, fetchedAtMs: opts.nowMs, expiresAtMs });
     }
     const wanted = byKid.get(keyid);
     if (!wanted) return { ok: false, reason: "keyid_not_published" };
@@ -14830,62 +15167,121 @@ async function fetchDirectoryKey(url, keyid, opts) {
 }
 function directoryUrlFor(agentUrl) {
   const url = new URL(agentUrl);
-  const path2 = url.pathname.replace(/\/+$/, "");
-  if (path2 !== WELL_KNOWN_SUFFIX) url.pathname = path2 + WELL_KNOWN_SUFFIX;
+  const path2 = url.pathname.replace(/\/+$/, "") || "/";
+  if (path2 === "/") url.pathname = WELL_KNOWN_SUFFIX;
+  else url.pathname = path2;
   url.hash = "";
   return url.toString();
+}
+async function lookupSnapshotKey(keys, keyid, nowMs, subtle) {
+  const nowSec = Math.floor(nowMs / 1e3);
+  const candidates = /* @__PURE__ */ new Map();
+  for (const raw of keys) {
+    const jwk = sanitizeJwk(raw);
+    if (!jwk || !keyTimeValid(jwk, nowSec)) continue;
+    const thumb = await jwkThumbprint(jwk.x, subtle);
+    candidates.set(thumb, jwk);
+    if (jwk.kid) candidates.set(jwk.kid, jwk);
+  }
+  const wanted = candidates.get(keyid);
+  if (!wanted) return { ok: false, reason: "key_not_in_snapshot" };
+  return { ok: true, jwk: wanted };
 }
 async function verifyWebBotAuthRequest(opts) {
   const options = opts ?? {};
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   try {
-    const parsed = parseSignatureHeaders(options.rawSignature, options.rawInput, options.rawAgent);
-    if (!parsed.present) return resolveOutcome({ state: "absent" });
-    const policy = enforcePolicy(parsed, nowMs);
-    if (!policy.ok) return resolveOutcome({ state: "policy_error", reason: policy.reason ?? "policy_failed" });
+    const set = parseSignatureHeadersMulti(options.rawSignature, options.rawInput, options.rawAgent);
+    if (!set.present) return resolveOutcome({ state: "absent" });
+    if (set.error) return resolveOutcome({ state: "parse_error", reason: set.error });
+    const members = options.memberLabel ? set.members.filter((member) => member.label === options.memberLabel) : set.members;
+    if (members.length === 0) return resolveOutcome({ state: "absent", reason: "no_matching_signature_label" });
     const subtle = options.subtle ?? getGlobalSubtle();
     if (!subtle) return resolveOutcome({ state: "unverified", reason: "crypto_unavailable" });
     const authority = options.authority ?? "";
     if (!authority || !isAscii(authority)) return resolveOutcome({ state: "policy_error", reason: "invalid_authority" });
-    const base = buildSignatureBase(parsed, {
-      "@authority": authority,
-      "signature-agent": parsed.agentComponentValue
-    });
-    if (!base) return resolveOutcome({ state: "policy_error", reason: "signature_base_unavailable" });
-    const agentUrl = parsed.agentUrl;
-    const keyid = parsed.params.keyid;
-    const directoryUrl = directoryUrlFor(agentUrl);
-    const lookup = await fetchDirectoryKey(directoryUrl, keyid, {
-      nowMs,
-      subtle,
-      fetch: options.fetch,
-      cache: options.cache,
-      timeoutMs: Number.isFinite(options.timeoutMs) ? options.timeoutMs : 5e3,
-      maxDirectoryBytes: Number.isFinite(options.maxDirectoryBytes) ? options.maxDirectoryBytes : 65536,
-      maxDirectoryKeys: Number.isFinite(options.maxDirectoryKeys) ? options.maxDirectoryKeys : 100
-    });
-    if (!lookup.ok) return resolveOutcome({ state: "unverified", reason: lookup.reason });
-    const valid = await verifyEd25519(subtle, lookup.jwk, parsed.signatureBytes, base);
-    if (!valid) return resolveOutcome({ state: "signature_mismatch" });
-    return resolveOutcome({
-      state: "verified",
-      keyid,
-      agentUrl,
-      directoryUrl,
-      keySource: lookup.keySource,
-      verifiedAtMs: nowMs
-    });
+    let neutralReason = null;
+    let invalidReason = null;
+    let mismatch = false;
+    for (const parsed of members) {
+      if (parsed.error) {
+        invalidReason = parsed.error;
+        continue;
+      }
+      const policy = enforcePolicy(parsed, nowMs);
+      if (!policy.ok) {
+        invalidReason = policy.reason ?? "policy_failed";
+        continue;
+      }
+      const base = buildSignatureBase(parsed, {
+        "@authority": authority,
+        "signature-agent": parsed.agentComponentValue
+      });
+      if (!base) {
+        invalidReason = "signature_base_unavailable";
+        continue;
+      }
+      const agentUrl = parsed.agentUrl;
+      const keyid = parsed.params.keyid;
+      let jwk = null;
+      let keySource = "directory";
+      if (options.snapshotKeys !== void 0) {
+        const lookup = await lookupSnapshotKey(options.snapshotKeys, keyid, nowMs, subtle);
+        if (!lookup.ok) {
+          neutralReason = lookup.reason;
+          continue;
+        }
+        jwk = lookup.jwk;
+        keySource = "snapshot";
+      } else {
+        const directoryUrl = directoryUrlFor(agentUrl);
+        const lookup = await fetchDirectoryKey(directoryUrl, keyid, {
+          nowMs,
+          subtle,
+          fetch: options.fetch,
+          cache: options.cache,
+          keyScope: options.keyScope ?? "",
+          timeoutMs: Number.isFinite(options.timeoutMs) ? options.timeoutMs : 5e3,
+          maxDirectoryBytes: Number.isFinite(options.maxDirectoryBytes) ? options.maxDirectoryBytes : 65536,
+          maxDirectoryKeys: Number.isFinite(options.maxDirectoryKeys) ? options.maxDirectoryKeys : 100
+        });
+        if (!lookup.ok) {
+          neutralReason = lookup.reason;
+          continue;
+        }
+        jwk = lookup.jwk;
+        keySource = lookup.keySource;
+      }
+      const valid = await verifyEd25519(subtle, jwk, parsed.signatureBytes, base);
+      if (!valid) {
+        mismatch = true;
+        continue;
+      }
+      return resolveOutcome({
+        state: "verified",
+        keyid,
+        agentUrl,
+        directoryUrl: options.snapshotKeys !== void 0 ? agentUrl : directoryUrlFor(agentUrl),
+        keySource,
+        verifiedAtMs: nowMs
+      });
+    }
+    if (neutralReason) return resolveOutcome({ state: "unverified", reason: neutralReason });
+    if (mismatch) return resolveOutcome({ state: "signature_mismatch" });
+    return resolveOutcome({ state: "policy_error", reason: invalidReason ?? "policy_failed" });
   } catch {
     return resolveOutcome({ state: "unverified", reason: "verification_error" });
   }
 }
 
 // src/lib/wbaVerifier.ts
-var WBA_TRUSTED_SIGNERS = [
+var WELL_KNOWN_SUFFIX2 = "/.well-known/http-message-signatures-directory";
+var WBA_PINNED_TRUSTED_SIGNERS = [
   {
     agentId: "manus_bot",
     operator: "Manus",
     directoryHosts: ["api.manus.im", "manus.im", "manus.ai"],
+    trustScope: "domain_well_known",
     category: "ai_agent",
     requirePinnedKey: false,
     directoryUrl: "https://api.manus.im/.well-known/http-message-signatures-directory"
@@ -14894,6 +15290,7 @@ var WBA_TRUSTED_SIGNERS = [
     agentId: "grok_agent",
     operator: "xAI",
     directoryHosts: ["cursorusercontent.com"],
+    trustScope: "domain_well_known",
     category: "ai_agent",
     requirePinnedKey: true,
     pinnedKeyX: ["STDZXOMW-Cg7paRpv_BtjujEHIQVNbzidfjY9M9w6hc"],
@@ -14907,39 +15304,103 @@ var WBA_TRUSTED_SIGNERS = [
     // Google publishes a bare-origin Signature-Agent (`https://agent.bot.goog`).
     directoryHosts: ["agent.bot.goog"],
     directoryHostSuffixes: [".bot.goog"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   },
   {
     agentId: "openai_agent",
     operator: "OpenAI",
     directoryHosts: ["openai.com", "chatgpt.com"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   },
   {
     agentId: "anthropic_agent",
     operator: "Anthropic",
     directoryHosts: ["anthropic.com", "claude.ai"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   },
   {
     agentId: "cloudflare_agent",
     operator: "Cloudflare",
     directoryHosts: ["cloudflare.com"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   },
   {
     agentId: "perplexity_agent",
     operator: "Perplexity",
     directoryHosts: ["perplexity.ai", "perplexity.com", "www.perplexity.com"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   },
   {
     agentId: "mistral_agent",
     operator: "Mistral",
     directoryHosts: ["mistral.ai"],
+    trustScope: "domain_well_known",
     category: "ai_agent"
   }
 ];
+function isPinnedSigner(signer) {
+  return signer.requirePinnedKey === true || (signer.pinnedKeyIds?.length ?? 0) > 0 || (signer.pinnedKeyX?.length ?? 0) > 0;
+}
+function canonicalizeAgentUri(raw) {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol.toLowerCase() !== "https:") return null;
+    if (url.username || url.password || url.hash) return null;
+    url.hostname = url.hostname.toLowerCase();
+    if (url.port === "443") url.port = "";
+    let path2 = url.pathname.replace(/\/+$/, "");
+    if (!path2) path2 = "/";
+    url.pathname = path2;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+function agentPathKind(canonicalUri) {
+  let path2;
+  try {
+    path2 = new URL(canonicalUri).pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return "explicit";
+  }
+  if (path2 === "/") return "origin";
+  if (path2 === WELL_KNOWN_SUFFIX2) return "well_known";
+  return "explicit";
+}
+function signerScope(signer) {
+  return signer.trustScope ?? (signer.canonicalAgentUri ? "exact_uri" : "domain_well_known");
+}
+function signersConflict(a, b) {
+  const au = canonicalizeAgentUri(a.canonicalAgentUri);
+  const bu = canonicalizeAgentUri(b.canonicalAgentUri);
+  if (au !== null && bu !== null && au === bu) return true;
+  const hosts = new Set(a.directoryHosts.map((host) => host.toLowerCase()));
+  return b.directoryHosts.some((host) => hosts.has(host.toLowerCase()));
+}
+function mergeTrustedSigners(base, extra) {
+  const merged = [];
+  for (const candidate of [...base, ...extra]) {
+    if (!candidate) continue;
+    const index = merged.findIndex((existing2) => signersConflict(existing2, candidate));
+    if (index < 0) {
+      merged.push(candidate);
+      continue;
+    }
+    const existing = merged[index];
+    if (isPinnedSigner(candidate) && !isPinnedSigner(existing)) merged[index] = candidate;
+  }
+  return merged;
+}
+var WBA_TRUSTED_SIGNERS = mergeTrustedSigners(
+  WBA_PINNED_TRUSTED_SIGNERS,
+  RADAR_WBA_SIGNERS
+);
 function headerValues(headers, name) {
   const wanted = name.toLowerCase();
   const values = [];
@@ -14967,12 +15428,57 @@ function hostFromAgentUrl(agentUrl) {
     return null;
   }
 }
-function matchesTrustAnchor(signer, host) {
-  const lower = host.toLowerCase();
-  if (signer.directoryHosts.some((candidate) => candidate.toLowerCase() === lower)) return true;
+function matchesTrustAnchor(signer, canonicalUri) {
+  if (signerScope(signer) === "exact_uri") {
+    const expected = canonicalizeAgentUri(signer.canonicalAgentUri ?? signer.directoryUrl);
+    return expected !== null && expected === canonicalUri;
+  }
+  const kind = agentPathKind(canonicalUri);
+  if (kind === "explicit") return false;
+  let host;
+  try {
+    host = new URL(canonicalUri).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (signer.directoryHosts.some((candidate) => candidate.toLowerCase() === host)) return true;
   return (signer.directoryHostSuffixes ?? []).some(
-    (suffix) => suffix.length > 1 && lower.endsWith(suffix.toLowerCase())
+    (suffix) => suffix.length > 1 && host.endsWith(suffix.toLowerCase())
   );
+}
+function findSigner(trust, canonicalUri) {
+  const candidates = trust.filter((signer) => matchesTrustAnchor(signer, canonicalUri));
+  if (candidates.length === 0) return null;
+  const pinned = candidates.filter(isPinnedSigner);
+  if (pinned.length > 0) return pinned[0];
+  const exact = candidates.filter((signer) => signerScope(signer) === "exact_uri");
+  return exact[0] ?? candidates[0];
+}
+function toHelperJwk(key) {
+  const jwk = { kty: "OKP", crv: "Ed25519", x: key.x };
+  if (key.kid) jwk.kid = key.kid;
+  if (Number.isFinite(key.nbf)) jwk.nbf = key.nbf;
+  if (Number.isFinite(key.exp)) jwk.exp = key.exp;
+  return jwk;
+}
+function snapshotKeyList(value) {
+  if (value === void 0) return void 0;
+  if (Array.isArray(value)) return value;
+  return value.keys;
+}
+function snapshotKeysFor(signer) {
+  const raw = signer.keys ?? snapshotKeyList(signer.jwks);
+  if (raw === void 0) return { present: false, keys: [] };
+  const keys = [];
+  for (const item of raw) {
+    if (!item || typeof item.x !== "string") continue;
+    if (item.kty && item.kty !== "OKP") continue;
+    if (item.crv && item.crv !== "Ed25519") continue;
+    const jwk = toHelperJwk(item);
+    if (!jwk.kid && item.jkt) jwk.kid = item.jkt;
+    keys.push(jwk);
+  }
+  return { present: true, keys };
 }
 function resolveAuthority(opts, headers) {
   if (typeof opts.authority === "string" && opts.authority.trim()) return opts.authority.trim();
@@ -15048,11 +15554,17 @@ function parseWbaHeaders(headers) {
     created: null,
     expires: null,
     covered: [],
+    coveredIdentifiers: [],
     rawSignatureInput: "",
     signatureBytes: null,
     agentHost: null,
     agentOrigin: null,
-    agentComponentValue: null
+    agentComponentValue: null,
+    agentUri: null,
+    canonicalAgentUri: null,
+    agentForm: null,
+    labels: [],
+    signatureCount: 0
   };
   try {
     const bag = headers || {};
@@ -15061,6 +15573,13 @@ function parseWbaHeaders(headers) {
       asHeaderValue(headerValues(bag, "signature-input")),
       asHeaderValue(headerValues(bag, "signature-agent"))
     );
+    const set = parseSignatureHeadersMulti(
+      asHeaderValue(headerValues(bag, "signature")),
+      asHeaderValue(headerValues(bag, "signature-input")),
+      asHeaderValue(headerValues(bag, "signature-agent"))
+    );
+    parsed.labels = set.members.map((member) => member.label ?? "").filter((label) => label.length > 0);
+    parsed.signatureCount = set.members.length;
     if (!helper.present) return parsed;
     parsed.present = true;
     parsed.label = helper.label ?? "";
@@ -15069,25 +15588,32 @@ function parseWbaHeaders(headers) {
     parsed.created = typeof helper.params.created === "number" ? helper.params.created : null;
     parsed.expires = typeof helper.params.expires === "number" ? helper.params.expires : null;
     parsed.covered = [...helper.covered];
+    parsed.coveredIdentifiers = [...helper.coveredRaw ?? []];
     parsed.rawSignatureInput = helper.rawInputValue ?? "";
     parsed.signatureBytes = helper.signatureBytes;
     parsed.agentHost = hostFromAgentUrl(helper.agentUrl);
     parsed.agentOrigin = helper.agentUrl ? new URL(helper.agentUrl).origin : null;
+    parsed.agentUri = helper.agentUrl;
+    parsed.canonicalAgentUri = canonicalizeAgentUri(helper.agentUrl);
     parsed.agentComponentValue = helper.agentComponentValue;
+    parsed.agentForm = helper.agentForm;
   } catch {
   }
   return parsed;
 }
 function mapStatus(outcome) {
+  const reason = "reason" in outcome ? outcome.reason : "";
+  if (outcome.kind === "NEUTRAL" && reason === "key_not_in_snapshot") {
+    return { status: "key_not_in_snapshot", reason, neutral: true };
+  }
   if (outcome.kind === "VALID") {
     return { status: "verified", reason: "signed-agent", neutral: false };
   }
-  const reason = outcome.reason;
   if (outcome.kind === "NEUTRAL") {
     if (reason === "no_signature") return { status: "absent", reason, neutral: true };
     return { status: "unavailable", reason, neutral: true };
   }
-  if (/(^|_)(expired|outside_validity_window|invalid_created|invalid_expires)$/.test(reason)) {
+  if (/(^|_)(expired|created_in_future|window_too_long|outside_validity_window|invalid_created|invalid_expires)$/.test(reason)) {
     return { status: "expired", reason, neutral: false };
   }
   if (/unsupported_alg|invalid_tag/.test(reason)) {
@@ -15101,6 +15627,7 @@ async function verifyWebBotAuth(opts) {
   const headers = options.headers ?? {};
   const authority = resolveAuthority(options, headers);
   const evidence = [];
+  let nonce = "";
   const finish = (status, extra) => ({
     status,
     verified: status === "verified",
@@ -15116,6 +15643,11 @@ async function verifyWebBotAuth(opts) {
     category: null,
     outcome: null,
     directoryUrl: null,
+    canonicalAgentUri: null,
+    trustScope: null,
+    agentUri: null,
+    matchedLabel: null,
+    signatureCount: 0,
     ...extra,
     evidence: [...evidence, ...extra?.evidence ?? []]
   });
@@ -15123,129 +15655,212 @@ async function verifyWebBotAuth(opts) {
     const rawSignature = asHeaderValue(headerValues(headers, "signature"));
     const rawInput = asHeaderValue(headerValues(headers, "signature-input"));
     const rawAgent = asHeaderValue(headerValues(headers, "signature-agent"));
-    const parsed = parseSignatureHeaders(rawSignature, rawInput, rawAgent);
-    const nonce = signatureNonce(headers, authority);
+    nonce = signatureNonce(headers, authority);
     const cached = cachedResult(nonce, nowMs);
     if (cached) return cached;
-    if (!parsed.present) {
-      return finish("absent", {
+    const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
+    if (!set.present) {
+      const result2 = finish("absent", {
         reason: "no_signature",
         outcome: "NEUTRAL",
         evidence: ["wba.absent"]
       });
+      rememberResult(nonce, result2, NONCE_TTL_UNVERIFIED_MS, nowMs);
+      return result2;
     }
-    if (parsed.error || !parsed.agentUrl || !parsed.signatureBytes) {
-      const reason = parsed.error ?? "invalid_signature";
-      return finish("invalid", {
-        reason,
+    if (set.error) {
+      const result2 = finish("invalid", {
+        reason: set.error,
         outcome: "INVALID",
-        keyId: parsed.params.keyid ?? null,
-        evidence: [`wba.parse:${reason}`]
+        evidence: [`wba.parse:${set.error}`]
       });
+      rememberResult(nonce, result2, NONCE_TTL_UNVERIFIED_MS, nowMs);
+      return result2;
     }
     const trust = options.trust ?? WBA_TRUSTED_SIGNERS;
-    const agentHost = hostFromAgentUrl(parsed.agentUrl);
-    const signer = agentHost ? trust.find((candidate) => matchesTrustAnchor(candidate, agentHost)) : void 0;
-    if (!signer) {
-      return finish("unknown_signer", {
-        reason: "unknown_signer",
-        outcome: "INVALID",
-        signerHost: agentHost,
-        keyId: parsed.params.keyid ?? null,
-        evidence: ["wba.signer:unknown"]
-      });
-    }
     const subtle = options.subtle ?? (globalThis.crypto && globalThis.crypto.subtle);
-    if (!subtle || typeof subtle.verify !== "function") {
-      return finish("unavailable", {
-        reason: "crypto_unavailable",
-        outcome: "NEUTRAL",
-        signerHost: agentHost,
-        keyId: parsed.params.keyid ?? null,
-        evidence: ["wba.crypto:unavailable"]
-      });
-    }
-    if (!authority) {
-      return finish("invalid", {
-        reason: "invalid_authority",
-        outcome: "INVALID",
-        signerHost: agentHost,
-        evidence: ["wba.authority:missing"]
-      });
-    }
-    const baseIdentity = {
-      operator: signer.operator,
-      agentId: signer.agentId,
-      signerHost: agentHost,
-      keyId: parsed.params.keyid ?? null,
-      category: signer.category ?? null
-    };
-    const outcome = await verifyWebBotAuthRequest({
-      rawSignature,
-      rawInput,
-      rawAgent,
-      authority,
-      nowMs,
-      subtle,
-      fetch: toFetchLike(options.fetchDirectory),
-      cache: options.directoryCache ?? /* @__PURE__ */ new Map()
-    });
-    const mapped = mapStatus(outcome);
-    const baseEvidence = [
-      ...parsed.params.tag ? [`wba.tag:${parsed.params.tag}`] : [],
-      `wba.coverage:${parsed.covered.join("+")}`,
-      `wba.keyid:${parsed.params.keyid ?? "none"}`
-    ];
-    if (mapped.status === "verified" && outcome.kind === "VALID") {
-      let keySource = "directory";
-      if (signer.requirePinnedKey) {
-        const pinned = new Set(signer.pinnedKeyIds ?? []);
-        for (const x of signer.pinnedKeyX ?? []) {
-          try {
-            pinned.add(await jwkThumbprint(x, subtle));
-          } catch {
-          }
-        }
-        if (!parsed.params.keyid || !pinned.has(parsed.params.keyid)) {
-          const failed2 = finish("unknown_signer", {
-            ...baseIdentity,
-            reason: "wba.pinned:fail",
-            outcome: "INVALID",
-            evidence: [...baseEvidence, "wba.pinned:fail"]
-          });
-          rememberResult(nonce, failed2, NONCE_TTL_UNVERIFIED_MS, nowMs);
-          return failed2;
-        }
-        keySource = "pinned";
+    const hasCrypto = Boolean(subtle && typeof subtle.verify === "function");
+    let unknownResult = null;
+    let snapshotMissResult = null;
+    let failedResult = null;
+    for (const member of set.members) {
+      const keyId = member.params.keyid ?? null;
+      const matchedLabel = member.label ?? null;
+      if (member.error || !member.agentUrl || !member.signatureBytes) {
+        const reason = member.error ?? "invalid_signature";
+        failedResult = finish("invalid", {
+          reason,
+          outcome: "INVALID",
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          evidence: [`wba.parse:${reason}`]
+        });
+        continue;
       }
-      const verified = finish("verified", {
-        ...baseIdentity,
-        keySource,
-        reason: "signed-agent",
-        identity: "signed",
-        verification_method: "rfc9421",
-        outcome: "VALID",
-        directoryUrl: outcome.directoryUrl ?? directoryUrlFor(parsed.agentUrl),
-        evidence: [...baseEvidence, `wba.verified:${agentHost}`]
+      const canonical = canonicalizeAgentUri(member.agentUrl);
+      const agentHost = hostFromAgentUrl(member.agentUrl);
+      if (!canonical) {
+        failedResult = finish("invalid", {
+          reason: "invalid_signature_agent_url",
+          outcome: "INVALID",
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          agentUri: member.agentUrl,
+          evidence: ["wba.agent:invalid_url"]
+        });
+        continue;
+      }
+      const signer = findSigner(trust, canonical);
+      if (!signer) {
+        unknownResult = finish("unknown_signer", {
+          reason: "unknown_signer",
+          outcome: "INVALID",
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          agentUri: member.agentUrl,
+          canonicalAgentUri: canonical,
+          evidence: ["wba.signer:unknown"]
+        });
+        continue;
+      }
+      if (!hasCrypto) {
+        failedResult = finish("unavailable", {
+          reason: "crypto_unavailable",
+          outcome: "NEUTRAL",
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          canonicalAgentUri: canonical,
+          agentUri: member.agentUrl,
+          evidence: ["wba.crypto:unavailable"]
+        });
+        continue;
+      }
+      if (!authority) {
+        failedResult = finish("invalid", {
+          reason: "invalid_authority",
+          outcome: "INVALID",
+          signerHost: agentHost,
+          keyId,
+          matchedLabel,
+          signatureCount: set.members.length,
+          canonicalAgentUri: canonical,
+          agentUri: member.agentUrl,
+          evidence: ["wba.authority:missing"]
+        });
+        continue;
+      }
+      const snapshot = snapshotKeysFor(signer);
+      const scope = signerScope(signer);
+      const baseIdentity = {
+        operator: signer.operator,
+        agentId: signer.agentId,
+        signerHost: agentHost,
+        keyId,
+        category: signer.category ?? null,
+        canonicalAgentUri: canonical,
+        trustScope: scope,
+        agentUri: member.agentUrl,
+        matchedLabel,
+        signatureCount: set.members.length
+      };
+      const outcome = await verifyWebBotAuthRequest({
+        rawSignature,
+        rawInput,
+        rawAgent,
+        authority,
+        nowMs,
+        subtle,
+        memberLabel: member.label ?? void 0,
+        keyScope: canonical,
+        // A snapshot-backed signer is verified offline; NEVER pass a fetcher to it.
+        snapshotKeys: snapshot.present ? snapshot.keys : void 0,
+        fetch: toFetchLike(options.fetchDirectory),
+        cache: options.directoryCache ?? /* @__PURE__ */ new Map()
       });
-      const expiresMs = typeof parsed.params.expires === "number" ? parsed.params.expires * 1e3 : nowMs + NONCE_TTL_UNVERIFIED_MS;
-      rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
-      return verified;
+      const mapped = mapStatus(outcome);
+      const baseEvidence = [
+        ...member.params.tag ? [`wba.tag:${member.params.tag}`] : [],
+        `wba.coverage:${member.covered.join("+")}`,
+        `wba.keyid:${member.params.keyid ?? "none"}`,
+        `wba.scope:${scope}`,
+        ...snapshot.present ? ["wba.snapshot:used"] : []
+      ];
+      if (mapped.status === "key_not_in_snapshot") {
+        snapshotMissResult = finish("key_not_in_snapshot", {
+          ...baseIdentity,
+          reason: "key_not_in_snapshot",
+          outcome: "NEUTRAL",
+          directoryUrl: canonical,
+          evidence: [...baseEvidence, "wba.snapshot:key_missing"]
+        });
+        continue;
+      }
+      if (mapped.status === "verified" && outcome.kind === "VALID") {
+        let keySource = snapshot.present ? "pinned" : "directory";
+        if (signer.requirePinnedKey) {
+          const pinned = new Set(signer.pinnedKeyIds ?? []);
+          for (const x of signer.pinnedKeyX ?? []) {
+            try {
+              pinned.add(await jwkThumbprint(x, subtle));
+            } catch {
+            }
+          }
+          if (!member.params.keyid || !pinned.has(member.params.keyid)) {
+            const failed = finish("unknown_signer", {
+              ...baseIdentity,
+              reason: "wba.pinned:fail",
+              outcome: "INVALID",
+              evidence: [...baseEvidence, "wba.pinned:fail"]
+            });
+            rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
+            return failed;
+          }
+          keySource = "pinned";
+        }
+        const verified = finish("verified", {
+          ...baseIdentity,
+          keySource,
+          reason: "signed-agent",
+          identity: "signed",
+          verification_method: "rfc9421",
+          outcome: "VALID",
+          directoryUrl: snapshot.present ? canonical : outcome.directoryUrl ?? directoryUrlFor(member.agentUrl),
+          evidence: [...baseEvidence, `wba.verified:${agentHost}`]
+        });
+        const expiresMs = typeof member.params.expires === "number" ? member.params.expires * 1e3 : nowMs + NONCE_TTL_UNVERIFIED_MS;
+        rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
+        return verified;
+      }
+      failedResult = finish(mapped.status, {
+        ...baseIdentity,
+        reason: mapped.reason,
+        outcome: outcome.kind,
+        evidence: [...baseEvidence, `wba.${outcome.kind.toLowerCase()}:${mapped.reason}`]
+      });
     }
-    const failed = finish(mapped.status, {
-      ...baseIdentity,
-      reason: mapped.reason,
-      outcome: outcome.kind,
-      evidence: [...baseEvidence, `wba.${outcome.kind.toLowerCase()}:${mapped.reason}`]
+    const result = snapshotMissResult ?? unknownResult ?? failedResult ?? finish("unavailable", {
+      reason: "unavailable",
+      outcome: "NEUTRAL",
+      signatureCount: set.members.length,
+      evidence: ["wba.unavailable"]
     });
-    rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
-    return failed;
+    rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+    return result;
   } catch {
-    return finish("invalid", {
+    const result = finish("invalid", {
       reason: "wba.error",
       outcome: "INVALID",
       evidence: ["wba.error"]
     });
+    if (nonce) rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
+    return result;
   }
 }
 
@@ -22966,6 +23581,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     );
     const edgeGeo = extractEdgeGeo(req);
     const edgeTrusted = edgeGeo.trusted === true;
+    const verifiedBotCategory = edgeTrusted ? edgeGeo.verifiedBotCategory : "";
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(extractedIp, isPublic, { edge: edgeGeo }),
       edgeGeo
@@ -24139,8 +24755,15 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     }
     const agentProofMethod = resolveAgentProofMethod(rawRequestHeaders);
     const wbaVerificationSucceeded = effectiveWba?.verified === true;
+    const wbaProofStatus = requestWba?.status ?? effectiveWba?.status ?? void 0;
+    const wbaProofFailed = isFailedWbaProof(wbaProofStatus);
+    const officialIpFeedVerified = Boolean(
+      aiAgent?.verified === true && aiAgent?.agentId !== "impostor-spoof" && AI_BOT_CIDR_SOURCES2.some((source) => matchesAiPrefixTable(location.publicIp, [source.id]))
+    );
+    const officialFeedProof = officialIpFeedVerified && !wbaProofFailed;
+    const edgeVerifiedProof = mapVerifiedBotCategory(verifiedBotCategory) !== null && !wbaProofFailed;
     const rfc9421SignedAgent = Boolean(
-      aiAgent?.detected && (agentProofMethod === "rfc9421" || agentProofMethod === "signed_agent" || aiAgent.executionMode === "RFC 9421 Signed Agent") || wbaVerificationSucceeded
+      !wbaProofFailed && (aiAgent?.detected && (agentProofMethod === "rfc9421" || agentProofMethod === "signed_agent" || aiAgent.executionMode === "RFC 9421 Signed Agent") || wbaVerificationSucceeded || officialFeedProof || edgeVerifiedProof)
     );
     const claimedVerifiedBotUa = /\b(?:googlebot|googleother|gptbot|chatgpt-user|oai-searchbot|claudebot|claude-user|claude-searchbot|perplexitybot|perplexity-user|grokbot|xai-bot|meta-externalagent|meta-externalfetcher|facebookbot|muse|bingbot|duckduckbot|baiduspider|yandexbot)\b/i.test(
       fullRequestUserAgent || ""
@@ -24161,6 +24784,16 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       userAgent: fullRequestUserAgent,
       webBotAuth: effectiveWba,
       ipInKnownBotCidr: Boolean(aiAgent?.verified),
+      // Distinct four-tier proof inputs. `ipInKnownBotCidr` above deliberately stays the legacy
+      // attribution flag — it is NOT the official feed proof. The verifier applies the strict
+      // precedence crypto_wba_signed > official_ip_feed > cf_edge_verified > declared_ua_claim
+      // and fails closed on a failed/forged WBA signature before any good rung.
+      wbaProofStatus,
+      officialIpFeedVerified,
+      // Sealed `request.cf.verifiedBotCategory`, parsed ONLY from the MAC-verified edge envelope.
+      verifiedBotCategory,
+      // UA claim is the weakest tier: a named crawler token without proof is a spoof, never good.
+      declaredUaClaim: claimedVerifiedBotUa,
       // A command-line automation tool persona (curl/wget/python-requests/...) announced by
       // a DOM-bearing client is a UA that "looks like a bot" even though it impersonates no
       // crawler: the shared normalizer flags it and the client probe emits the hard
@@ -24185,9 +24818,9 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       // Weight-0 protocol-inspection axis only; never a bad-bot verdict.
       activeCdpInspection: activeCdpInspectionActive
     });
-    const verifierSpoofed = botVerifierVerdict.reason === "spoofed-impersonation" || botVerifierVerdict.identity === "spoofed";
-    const verifierSignedGood = !verifierSpoofed && (botVerifierVerdict.reason === "signed-agent" || botVerifierVerdict.reason === "verified-agent" || botVerifierVerdict.identity === "signed" || botVerifierVerdict.identity === "verified");
-    const spoofedVerifiedBotClaim = !verifierSignedGood && (claimedVerifiedBotUa && !signedGoodBot && !aiAgent?.verified || verifierSpoofed);
+    const verifierSpoofed = wbaProofFailed || botVerifierVerdict.reason === "spoofed-impersonation" || botVerifierVerdict.identity === "spoofed";
+    const verifierSignedGood = !wbaProofFailed && !verifierSpoofed && (botVerifierVerdict.verdict === "good" || botVerifierVerdict.reason === "signed-agent" || botVerifierVerdict.reason === "verified-agent" || botVerifierVerdict.identity === "signed" || botVerifierVerdict.identity === "verified");
+    const spoofedVerifiedBotClaim = wbaProofFailed || !verifierSignedGood && (claimedVerifiedBotUa && !signedGoodBot && !aiAgent?.verified || verifierSpoofed);
     const verifierStealthAutomation = !verifierSignedGood && !spoofedVerifiedBotClaim && botVerifierVerdict.verdict === "bad" && botVerifierVerdict.reason === "automated-runtime";
     if (verifierStealthAutomation && !hardAutomationSignals) {
       hardAutomationSignals = true;

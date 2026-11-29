@@ -1,0 +1,74 @@
+name: Sync Radar WBA signers (read-only drift check)
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+# Read-only by design: this job never commits, pushes, or deploys. If the
+# generated signers module drifts, the job fails and the refreshed copy is
+# uploaded as an artifact for a maintainer to review and commit manually.
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Radar WBA signers drift check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HAS_CLOUDFLARE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+
+      - name: Refresh signers from Cloudflare Radar
+        if: env.HAS_CLOUDFLARE_TOKEN == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node scripts/build-radar-signers.mjs
+
+      - name: No Cloudflare token — skip refresh
+        if: env.HAS_CLOUDFLARE_TOKEN != 'true'
+        run: |
+          echo "NOTICE: CLOUDFLARE_API_TOKEN is not configured for this repository."
+          echo "Skipping 'node scripts/build-radar-signers.mjs'; no refresh was attempted."
+          echo "src/lib/radarWbaSigners.ts is left untouched; the drift check below still runs."
+          {
+            echo '## Radar WBA signers: refresh skipped'
+            echo
+            echo '`CLOUDFLARE_API_TOKEN` is not configured, so `node scripts/build-radar-signers.mjs` was skipped.'
+            echo 'The committed `src/lib/radarWbaSigners.ts` was left untouched.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drift check (expected clean)
+        id: drift
+        run: git diff --exit-code src/lib/radarWbaSigners.ts
+
+      - name: Write drift summary
+        if: failure() && steps.drift.outcome == 'failure'
+        run: |
+          {
+            echo '## Radar WBA signers drift detected'
+            echo
+            echo '`node scripts/build-radar-signers.mjs` changed `src/lib/radarWbaSigners.ts`.'
+            echo 'This workflow is read-only: nothing was committed, pushed, or deployed.'
+            echo 'Download the `radarWbaSigners.refreshed.ts` artifact, review it, and commit it manually.'
+            echo
+            echo '### Diff'
+            echo '```diff'
+            git diff -- src/lib/radarWbaSigners.ts
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload refreshed signers file
+        if: failure() && steps.drift.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: radarWbaSigners.refreshed.ts
+          path: src/lib/radarWbaSigners.ts
+          if-no-files-found: error

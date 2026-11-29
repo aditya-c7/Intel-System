@@ -61,6 +61,12 @@ export interface EdgeGeoHeaders {
   /** Comma-joined feed provenance for `netFlags` (empty when unsealed). */
   netFlagsSources: string;
   /**
+   * Bot category sealed inside the signed `x-intel-edge-geo` payload by the Worker. Only
+   * populated when `trusted === true` (the MAC was accepted); it is blank for hints, raw
+   * platform headers and unverified envelopes so a client cannot assert a bot verdict.
+   */
+  verifiedBotCategory: string;
+  /**
    * True ONLY when `x-intel-edge-geo` carried a signature that the caller-supplied verifier
    * accepted. Raw platform headers (Vercel / Cloudflare), unsigned Worker payloads, signed
    * envelopes read without a verifier, and rejected signed envelopes are always false:
@@ -351,6 +357,8 @@ interface EdgeGeoPayload {
   netFlags?: string | number;
   /** Comma-joined feed provenance for netFlags. */
   netFlagsSources?: string;
+  /** Bot category sealed by the Worker inside the signed payload. */
+  verifiedBotCategory?: string;
   asn_network?: string;
   colo?: string;
 }
@@ -508,6 +516,7 @@ function unverifiedEdgeGeo(): EdgeGeoHeaders {
     asnNetwork: '',
     netFlags: null,
     netFlagsSources: '',
+    verifiedBotCategory: '',
     isTorNetwork: false,
     trusted: false,
     source: 'unverified',
@@ -609,6 +618,9 @@ export function readEdgeGeoHeaders(
         isTorNetwork,
         netFlags,
         netFlagsSources: payloadText(payload, 'netFlagsSources'),
+        // Sealed bot category is surfaced only from a MAC-accepted payload; a hint's copy
+        // is never surfaced, so no unauthenticated caller can assert a bot verdict.
+        verifiedBotCategory: trusted ? payloadText(payload, 'verifiedBotCategory') : '',
         trusted,
         source: trusted ? 'cloudflare' : 'hint',
       };
@@ -697,6 +709,8 @@ export function readEdgeGeoHeaders(
     // net-intel table — only the Worker's sealed payload does. Honest null here.
     netFlags: null,
     netFlagsSources: '',
+    // Raw platform headers never carry a sealed bot category — no value is invented here.
+    verifiedBotCategory: '',
     // Raw platform headers are unauthenticated here: exposed as evidence only, never trusted.
     trusted: false,
     source,

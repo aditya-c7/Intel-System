@@ -174,6 +174,7 @@ const BLANK_EDGE_GEO: EdgeGeoHeaders = {
   asnNetwork: '',
   netFlags: null,
   netFlagsSources: '',
+  verifiedBotCategory: '',
   isTorNetwork: false,
   trusted: false,
   source: 'unverified',
@@ -199,6 +200,7 @@ const EDGE_GEO_RESULT_KEYS = [
   'source',
   'timezone',
   'trusted',
+  'verifiedBotCategory',
 ].sort();
 
 /* -------------------------------------------------------------------------- */

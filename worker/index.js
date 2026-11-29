@@ -197,6 +197,13 @@ const UNTRUSTED_FORWARD_HEADERS = [
   'cf-ipaccuracy-radius',
   'cf-as-network',
   'cf-asn-network',
+  // verifiedBotCategory is a free, all-plan request.cf signal stamped inside the signed
+  // x-intel-edge-geo envelope. Strip every inbound lookalike so a client cannot inject a
+  // bot category of its choosing. The genuine WBA signature triple is NOT in this list.
+  'verifiedbotcategory',
+  'verified-bot-category',
+  'x-intel-verified-bot-category',
+  'cf-verified-bot-category',
 ];
 
 /** Document headers that would pin a stale/cached copy of a UA-specific verdict. */
@@ -490,6 +497,9 @@ async function buildEdgeGeoHeader(request, env) {
     postalCode: cfString(cf.postalCode),
     continent: cfString(cf.continent),
     colo: cfString(cf.colo),
+    // Free on all plans; empty string off Cloudflare (no request.cf). Sealed inside
+    // x-intel-edge-geo; inbound lookalikes are stripped via UNTRUSTED_FORWARD_HEADERS.
+    verifiedBotCategory: cfString(cf.verifiedBotCategory),
     // All-plan request.cf transport fields. JA3 / JA4T and raw TCP-SYN OS fingerprints are
     // Bot-Management-only and deliberately omitted — the server reports them as "Unavailable".
     tlsVersion: cfString(cf.tlsVersion),

@@ -3,8 +3,9 @@
  * tokens.
  *
  * DESIGN CONTRACT
- * - Dependency-free and browser-safe: no Node APIs, no imports, no platform globals touched
- *   at module load. Safe to import from the Vite UI, the Cloudflare worker and the server.
+ * - Dependency-free and browser-safe: no Node APIs and no platform globals touched at module
+ *   load. Its only import is the pure, zero-I/O `./radarWbaSigners` metadata snapshot. Safe to
+ *   import from the Vite UI, the Cloudflare worker and the server.
  * - Every derived legacy view (GOOD_BOT_UA_RULES, AI_AGENT_UA_RULES, BOT_DIRECTORY, …) is
  *   computed from AGENT_REGISTRY, so there is exactly one source of truth.
  * - "good" bot means search_crawler / link_preview only. Every AI category is "bad" in the
@@ -12,6 +13,8 @@
  *   crawlers) is likewise never "good": only network proof can mark a bot verified, and the
  *   good verdict additionally requires the search_crawler / link_preview category.
  */
+
+import { RADAR_AGENT_META, type RadarAgentMeta } from './radarWbaSigners';
 
 /* -------------------------------------------------------------------------- */
 /* Public types                                                                */
@@ -1118,9 +1121,91 @@ export type AgentId = (typeof REGISTRY_LITERAL)[number]['id'];
 /** The catalog, widened to AgentDef so optional fields are accessible in derived views. */
 export const AGENT_REGISTRY: readonly AgentDef[] = REGISTRY_LITERAL;
 
-export const AGENT_BY_ID: Record<string, AgentDef> = Object.fromEntries(
-  AGENT_REGISTRY.map((agent) => [agent.id, agent])
-) as Record<string, AgentDef>;
+/* -------------------------------------------------------------------------- */
+/* Radar metadata fallbacks                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** Every value the canonical `AgentCategory` taxonomy accepts (see radar metadata below). */
+const CANONICAL_CATEGORIES: readonly AgentCategory[] = [
+  'search_crawler',
+  'link_preview',
+  'archiver',
+  'ai_crawler',
+  'ai_search',
+  'ai_assistant',
+  'ai_agent',
+  'ai_browser',
+  'browser_automation',
+  'autonomous_agent',
+  'spoofed',
+  'policy_token',
+];
+
+export type RadarKindBadge = 'AGENT' | 'BOT';
+
+interface RadarFallback {
+  def: AgentDef;
+  kind: RadarKindBadge;
+  category: AgentCategory;
+}
+
+/** `kind` is a classification badge (AGENT / BOT), never a verification grade. */
+function radarKindBadge(kind: string | null | undefined): RadarKindBadge {
+  return typeof kind === 'string' && /\bagent\b/i.test(kind) ? 'AGENT' : 'BOT';
+}
+
+function radarCategory(meta: Pick<RadarAgentMeta, 'canonicalCategory' | 'kind'>): AgentCategory {
+  const category = meta.canonicalCategory;
+  if (CANONICAL_CATEGORIES.includes(category)) return category;
+  // Unknown / deprecated Radar categories stay canonical and conservative: they can never
+  // become a "good" bot category from metadata alone.
+  return radarKindBadge(meta.kind) === 'AGENT' ? 'ai_agent' : 'autonomous_agent';
+}
+
+const PINNED_AGENT_IDS = new Set(AGENT_REGISTRY.map((agent) => agent.id));
+
+/**
+ * Cloudflare Radar metadata resolved by id, as a FALLBACK only. Pinned catalog entries always
+ * win, and nothing here is added to AGENT_REGISTRY: `userAgentPatterns` stay metadata, so the
+ * UA matcher, the good/AI UA rules, BOT_DIRECTORY and the proof tier are all untouched.
+ * `minProofForVerified: 'ua_claim'` keeps every fallback at identity 'unknown' until the caller
+ * supplies real Web Bot Auth / network proof.
+ */
+const RADAR_FALLBACKS: readonly RadarFallback[] = RADAR_AGENT_META.filter(
+  (meta) => Boolean(meta && typeof meta.id === 'string' && meta.id && !PINNED_AGENT_IDS.has(meta.id))
+).map((meta) => {
+  const kind = radarKindBadge(meta.kind);
+  const category = radarCategory(meta);
+  return {
+    def: {
+      id: meta.id,
+      displayName: meta.name || meta.id,
+      provider: meta.operator || 'Unknown',
+      category,
+      bucket: 'none',
+      // Lookup-only records: ranked after every pinned agent and never UA-matched (`which: []`).
+      rank: 950,
+      which: [],
+      minProofForVerified: 'ua_claim',
+      executionMode: meta.category || undefined,
+    },
+    kind,
+    category,
+  };
+});
+
+const RADAR_FALLBACK_BY_ID: ReadonlyMap<string, RadarFallback> = new Map(
+  RADAR_FALLBACKS.map((entry) => [entry.def.id, entry])
+);
+
+/**
+ * Pinned agents keep their original insertion order; Radar fallbacks are appended only for
+ * ids the canonical catalog does not already define.
+ */
+export const AGENT_BY_ID: Record<string, AgentDef> = Object.fromEntries([
+  ...AGENT_REGISTRY.map((agent) => [agent.id, agent] as const),
+  ...RADAR_FALLBACKS.map((entry) => [entry.def.id, entry.def] as const),
+]) as Record<string, AgentDef>;
 
 /* -------------------------------------------------------------------------- */
 /* Derived legacy-compatible views                                             */
@@ -1324,9 +1409,41 @@ export interface AgentDisplay {
   label: string;
 }
 
+function displayField(record: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+/**
+ * Radar display metadata for a fallback id or a bare record carrying Radar fields. The name,
+ * operator, canonical category and AGENT/BOT kind are CLASSIFICATION metadata only — the proof
+ * badge stays driven by the caller-supplied `identity`, so metadata can never verify an agent.
+ */
+function radarDisplayFor(agent: AgentDef): RadarFallback | null {
+  const known = RADAR_FALLBACK_BY_ID.get(agent.id);
+  if (known) return known;
+  const record = agent as unknown as Record<string, unknown>;
+  // `category` is mandatory on EVERY AgentDef, so it can never be the Radar gate. Only Radar
+  // metadata carries `kind` / `canonicalCategory` / `agentType`; without one of these the agent
+  // is a pinned catalog entry and must keep the legacy `badge · name · provider` label.
+  const kind = displayField(record, ['kind', 'agentType']);
+  const canonicalCategory = displayField(record, ['canonicalCategory']);
+  if (!kind && !canonicalCategory) return null;
+  const kindBadge = radarKindBadge(kind);
+  const category = CANONICAL_CATEGORIES.includes(canonicalCategory as AgentCategory)
+    ? (canonicalCategory as AgentCategory)
+    : (kindBadge === 'AGENT' ? 'ai_agent' : 'autonomous_agent');
+  return { def: agent, kind: kindBadge, category };
+}
+
 /**
  * Canonical display for an identified agent and its proof identity. The exact agent name and
  * provider are ALWAYS shown — a failed verification changes only the badge, never the identity.
+ * Radar metadata agents additionally render their canonical category and AGENT/BOT kind through
+ * the same existing display fields.
  */
 export function displayFor(
   agent: AgentDef,
@@ -1337,8 +1454,14 @@ export function displayFor(
       : identity === 'signed' ? 'Signed'
         : identity === 'spoofed' ? 'Spoofed'
           : 'Unverified';
-  const name = agent.displayName;
-  const provider = agent.provider;
+  const record = agent as unknown as Record<string, unknown>;
+  const name = agent.displayName || displayField(record, ['name', 'agentName']) || agent.id;
+  const provider = agent.provider || displayField(record, ['operator', 'organization', 'vendor']);
+  const radar = radarDisplayFor(agent);
+  if (radar) {
+    const label = [badge, radar.kind, name, provider, radar.category].filter(Boolean).join(' · ');
+    return { badge, name, provider, label };
+  }
   const label = provider ? `${badge} · ${name} · ${provider}` : `${badge} · ${name}`;
   return { badge, name, provider, label };
 }
