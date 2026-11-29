@@ -908,6 +908,43 @@ async function caseN() {
   check(id, 'HTML contains application/ld+json JSON-LD', ldBlocks.length > 0, 'application/ld+json script', (body.match(/<script\b[^>]*application\/ld\+json[^>]*>/i) || ['missing'])[0]);
   check(
     id,
+    'HTML declares the OpenGraph preview banner',
+    /<meta\b[^>]*property=["']og:image["'][^>]*content=["']https:\/\/intel\.adityahq\.me\/assets\/intel-banner\.png["']/i.test(body),
+    'absolute og:image URL',
+    (body.match(/<meta\b[^>]*og:image["'][^>]*>/i) || ['missing'])[0]
+  );
+  check(
+    id,
+    'HTML declares the Twitter preview banner',
+    /<meta\b[^>]*name=["']twitter:image["'][^>]*content=["']https:\/\/intel\.adityahq\.me\/assets\/intel-banner\.png["']/i.test(body),
+    'absolute twitter:image URL',
+    (body.match(/<meta\b[^>]*twitter:image["'][^>]*>/i) || ['missing'])[0]
+  );
+  check(
+    id,
+    'HTML links the hosted favicon assets',
+    /href=["']\/assets\/intel-icon\.svg["']/i.test(body) && /href=["']\/assets\/intel-icon-192\.png["']/i.test(body),
+    'SVG + PNG icon links',
+    (body.match(/<link\b[^>]*icon[^>]*>/gi) || ['missing']).join(' ')
+  );
+  const faviconAsset = await fetchDocument('/assets/intel-icon.svg');
+  check(
+    id,
+    'favicon SVG is served directly',
+    faviconAsset.status === 200 && /image\/svg\+xml/i.test(String(faviconAsset.headers.get('content-type'))),
+    '200 + image/svg+xml',
+    `${faviconAsset.status} ${faviconAsset.headers.get('content-type')}`
+  );
+  const bannerAsset = await fetchDocument('/assets/intel-banner.png');
+  check(
+    id,
+    'preview banner PNG is served directly',
+    bannerAsset.status === 200 && /image\/png/i.test(String(bannerAsset.headers.get('content-type'))),
+    '200 + image/png',
+    `${bannerAsset.status} ${bannerAsset.headers.get('content-type')}`
+  );
+  check(
+    id,
     'JSON-LD parses with the schema.org context',
     ldTypes.some((type) => type && type !== 'invalid JSON-LD'),
     'a valid schema.org JSON-LD block',
