@@ -84,9 +84,12 @@ try {
     ['sig appended after signing', 'payload.sig = await hmacSha256Hex(secret, signedPayloadText)'],
     ['untrusted headers deleted before forwarding', 'for (const name of UNTRUSTED_FORWARD_HEADERS) headers.delete(name)'],
     ['stamp on the forwarded request', 'headers.set(EDGE_GEO_HEADER, await buildEdgeGeoHeader(request, env))'],
+    ['edge identity from actual proof', 'function identityFromEdgeProof('],
   ]) {
     assert.ok(workerSource.includes(marker), `worker/index.js must contain ${label}: ${marker}`);
   }
+  assert.ok(!workerSource.includes('identityFromAgent(info)'),
+    'edge identity must not come from a registry proof requirement');
 
   // The deny-list itself must cover the geo header and both forwarded-IP spellings.
   const untrustedStart = workerSource.indexOf('const UNTRUSTED_FORWARD_HEADERS = [');
@@ -196,6 +199,20 @@ try {
     assert.match(page.headers.get('content-type'), /text\/html/);
     await page.text();
   }
+
+  // A crawler UA alone is a claim, not proof. Edge headers must never say Verified/Signed
+  // without real Cloudflare Bot Management or RFC 9421 proof (the identify path reports Spoofed).
+  const claimedCrawler = await request('/', {
+    headers: {
+      'Sec-Fetch-Mode': 'navigate',
+      'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+    },
+  });
+  assert.equal(claimedCrawler.status, 200);
+  const claimedIdentity = claimedCrawler.headers.get('X-Intel-Bot-Identity');
+  assert.ok(!['verified', 'signed'].includes(claimedIdentity),
+    `fake crawler UA must not be labelled ${claimedIdentity}`);
+  await claimedCrawler.text();
 
   // ------------------------------------------------- phase B: restart persistence
   await stop();
