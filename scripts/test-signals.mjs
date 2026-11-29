@@ -362,7 +362,11 @@ async function caseA(torExitIp) {
   const isExit = vpn.status === 'Tor Exit Node';
   const isRelay = vpn.status === 'Tor Relay (Non-Exit)';
   check(id, 'vpn.status is a Tor classification', isExit || isRelay, 'Tor Exit Node | Tor Relay (Non-Exit)', vpn.status);
-  const minScore = isExit ? 9 : 7;
+  // server.ts scores a CONFIRMED exit relay at +9 and a non-exit relay at +6 (the card text
+  // itself says "+6 card"). The public Tor bulk list is not an exit list: its long-lived
+  // fallback IP was reclassified non-exit externally, so pinning >=7 here was never aligned
+  // with the product's own scoring contract and broke CI when that data changed.
+  const minScore = isExit ? 9 : 6;
   check(
     id,
     `vpn.scoreOutOf10 is at least ${minScore} for a Tor ${isExit ? 'exit' : 'relay'}`,
