@@ -26378,16 +26378,158 @@ function documentBotVerdict(ua) {
 function escapeHtmlAttribute(value) {
   return String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
+var SITE_TITLE = "Intel \u2014 First-Party Visitor Identity & Network Intelligence";
+var SITE_SUMMARY = "Intel is a first-party visitor identity and network-intelligence dashboard: connection-derived geolocation, ASN / organization, transport details and a bot / automation verdict, with no third-party cookies and no cross-site trackers.";
+var SITE_ORIGIN = (process.env.APP_URL || "https://intel.adityahq.me").replace(/\/+$/, "");
+var DISCOVERY_FILES = [
+  { route: "/robots.txt", file: "robots.txt", contentType: "text/plain; charset=utf-8" },
+  { route: "/llms.txt", file: "llms.txt", contentType: "text/markdown; charset=utf-8" },
+  { route: "/agents.md", file: "agents.md", contentType: "text/markdown; charset=utf-8" },
+  { route: "/sitemap.xml", file: "sitemap.xml", contentType: "application/xml; charset=utf-8" }
+];
+function markdownValue(value) {
+  return String(value || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim() || "Unavailable";
+}
+function renderAgentMarkdown(req) {
+  const { ip, isPublic } = extractVisitorIp(req);
+  const edge = extractEdgeGeo(req);
+  const verdict = documentBotVerdict(String(req.headers["user-agent"] || ""));
+  const country = edge.countryCode || edge.country || "";
+  return [
+    `# ${SITE_TITLE}`,
+    "",
+    SITE_SUMMARY,
+    "",
+    "## Live edge telemetry",
+    "",
+    `- visitor_ip: ${markdownValue(ip)}`,
+    `- ip_public: ${isPublic ? "true" : "false"}`,
+    `- asn: ${markdownValue(edge.asn)}`,
+    `- asn_organization: ${markdownValue(edge.organization)}`,
+    `- country: ${markdownValue(country)}`,
+    `- city: ${markdownValue(edge.city)}`,
+    `- bot_verdict: ${markdownValue(verdict.verdict)}`,
+    `- bot_agent: ${markdownValue(verdict.agent)}`,
+    `- build_sha: ${markdownValue(BUILD_SHA)}`,
+    "",
+    "## Explore",
+    "",
+    "- [llms.txt](/llms.txt) \u2014 site purpose and crawler-facing summary.",
+    "- [agents.md](/agents.md) \u2014 instructions for visiting agents.",
+    "- [identify API](/api/visitor/identify) \u2014 first-party visitor identity endpoint.",
+    "- [health](/api/health) \u2014 stateless health probe.",
+    "",
+    "First-party only; no third-party cookies and no cross-site trackers.",
+    ""
+  ].join("\n");
+}
+function renderDocumentMetadata(verdict) {
+  const verdictText = verdict.verdict || "not_detected";
+  const agentText = verdict.agent || "none";
+  const siteUrl = `${SITE_ORIGIN}/`;
+  const meta = `<meta name="intel:verdict" content="${escapeHtmlAttribute(
+    verdictText
+  )}" data-agent="${escapeHtmlAttribute(agentText)}">`;
+  const head = [
+    `<link rel="canonical" href="${escapeHtmlAttribute(siteUrl)}">`,
+    `<meta property="og:title" content="${escapeHtmlAttribute(SITE_TITLE)}">`,
+    `<meta property="og:description" content="${escapeHtmlAttribute(SITE_SUMMARY)}">`,
+    '<meta property="og:type" content="website">',
+    `<meta property="og:url" content="${escapeHtmlAttribute(siteUrl)}">`,
+    '<meta property="og:site_name" content="Intel">',
+    meta,
+    `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "WebSite",
+      name: "Intel",
+      url: siteUrl,
+      description: SITE_SUMMARY
+    }).replace(/</g, "\\u003c")}</script>`
+  ].join("");
+  const body = `<noscript><strong>${escapeHtmlAttribute(
+    SITE_TITLE
+  )}</strong> \u2014 ${escapeHtmlAttribute(SITE_SUMMARY)} Live automated-visitor verdict: <strong>${escapeHtmlAttribute(
+    verdictText
+  )}</strong> (agent: ${escapeHtmlAttribute(
+    agentText
+  )}). JavaScript is required for the full dashboard.</noscript>`;
+  const headers = {
+    "X-Intel-Bot-Verdict": verdictText,
+    "X-Intel-Bot-Agent": agentText,
+    "X-Robots-Tag": "index, follow",
+    Link: [
+      `<${SITE_ORIGIN}/llms.txt>; rel="alternate"; type="text/markdown"`,
+      `<${SITE_ORIGIN}/agents.md>; rel="help"; type="text/markdown"`,
+      `<${SITE_ORIGIN}/sitemap.xml>; rel="sitemap"; type="application/xml"`
+    ].join(", "),
+    "Cache-Control": "no-store"
+  };
+  return { head, body, headers };
+}
+function injectDocumentMetadata(html, metadata) {
+  let injected = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${metadata.head}</head>`) : `${metadata.head}${html}`;
+  injected = /<body\b[^>]*>/i.test(injected) ? injected.replace(/<body\b[^>]*>/i, (openTag) => `${openTag}${metadata.body}`) : `${metadata.body}${injected}`;
+  return injected;
+}
 async function startStandaloneServer() {
-  if (process.env.NODE_ENV !== "production") {
+  const isProduction = process.env.NODE_ENV === "production";
+  const distPath = path.join(process.cwd(), "dist");
+  let vite = null;
+  if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
+    vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa"
     });
+  }
+  for (const file of DISCOVERY_FILES) {
+    app.get(file.route, (_req, res) => {
+      fs.readFile(path.join(process.cwd(), "public", file.file), "utf8", (readError, body) => {
+        if (readError || typeof body !== "string") {
+          res.status(404).end();
+          return;
+        }
+        res.setHeader("Content-Type", file.contentType);
+        res.setHeader("Cache-Control", "public, max-age=3600");
+        res.status(200).send(body);
+      });
+    });
+  }
+  const loadIndexHtml = async (originalUrl) => {
+    if (vite) {
+      const raw = await fs.promises.readFile(path.join(process.cwd(), "index.html"), "utf8");
+      return vite.transformIndexHtml(originalUrl, raw);
+    }
+    try {
+      return await fs.promises.readFile(path.join(distPath, "index.html"), "utf8");
+    } catch {
+      return fs.promises.readFile(path.join(process.cwd(), "index.html"), "utf8");
+    }
+  };
+  app.get("/", async (req, res, next) => {
+    const accept = String(req.headers.accept || "").toLowerCase();
+    if (accept.includes("text/markdown")) {
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.vary("Accept");
+      res.status(200).send(renderAgentMarkdown(req));
+      return;
+    }
+    const metadata = renderDocumentMetadata(
+      documentBotVerdict(String(req.headers["user-agent"] || ""))
+    );
+    for (const [name, value] of Object.entries(metadata.headers)) res.setHeader(name, value);
+    res.vary("Accept");
+    try {
+      const html = await loadIndexHtml(req.originalUrl || "/");
+      res.status(200).type("html").send(injectDocumentMetadata(html, metadata));
+    } catch {
+      next();
+    }
+  });
+  if (vite) {
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), "dist");
     app.use((req, res, next) => {
       if (req.method !== "GET" || req.path !== "/") {
         next();

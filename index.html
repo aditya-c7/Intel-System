@@ -5,11 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="google-site-verification" content="ZgEq7pNCxxe4VNPYVaX8jS9IuZWY42FXap3R5XyzxBk" />
     <title>Intel System</title>
-    <meta name="description" content="First-party visitor identification and network intelligence system." />
-    <meta property="og:title" content="Intel System" />
-    <meta property="og:description" content="First-party visitor identification and network intelligence system." />
+    <meta name="description" content="Intel System is a first-party visitor identity and network intelligence dashboard: browser fingerprints, geolocation, ASN data, bot verdicts, and RFC 9421 Web Bot Auth verification." />
+    <link rel="canonical" href="https://intel.adityahq.me/" />
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="LLMs Guide" />
     <meta property="og:type" content="website" />
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta property="og:site_name" content="Intel System" />
+    <meta property="og:title" content="Intel System - First-Party Visitor Identity and Network Intelligence" />
+    <meta property="og:description" content="Intel System is a first-party visitor identity and network intelligence dashboard: browser fingerprints, geolocation, ASN data, bot verdicts, and RFC 9421 Web Bot Auth verification." />
+    <meta property="og:url" content="https://intel.adityahq.me/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Intel System - First-Party Visitor Identity and Network Intelligence" />
+    <meta name="twitter:description" content="Intel System is a first-party visitor identity and network intelligence dashboard: browser fingerprints, geolocation, ASN data, bot verdicts, and RFC 9421 Web Bot Auth verification." />
     <link rel="preconnect" href="https://fonts.bunny.net" crossorigin />
     <link href="https://fonts.bunny.net/css?family=jetbrains-mono:400,500,600|plus-jakarta-sans:500,600,700|public-sans:400,500,600&display=swap" rel="stylesheet" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230F172A'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='16' font-weight='bold' fill='%23F05A28' text-anchor='middle'%3EI%3C/text%3E%3C/svg%3E" />
@@ -27,6 +33,68 @@
           /* ignore */
         }
       })();
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebApplication",
+            "@id": "https://intel.adityahq.me/#webapp",
+            "name": "Intel System",
+            "url": "https://intel.adityahq.me/",
+            "applicationCategory": "SecurityApplication",
+            "description": "A first-party visitor identity and network intelligence dashboard. It inspects your own browser visit for device hints, connection-derived geolocation, ASN and CIDR network data, an edge-derived JA4H-style HTTP fingerprint, browser and CDP telemetry, and named bots or AI agents.",
+            "featureList": [
+              "First-party visitor identity and persistent visit history",
+              "Connection-derived geolocation with ASN and CIDR network intelligence",
+              "JA4H-style HTTP header fingerprinting, with TLS JA3 and JA4 reported as unavailable",
+              "Bot and automation verdicts from browser and CDP telemetry",
+              "RFC 9421 Web Bot Auth verification against a reviewed Cloudflare Radar signer snapshot"
+            ],
+            "inLanguage": "en",
+            "isAccessibleForFree": true
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://intel.adityahq.me/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "What does Intel System analyze?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "It inspects your own browser visit first-party: device and OS hints, connection-derived geolocation, ASN and CIDR network classification, an edge-derived JA4H-style HTTP fingerprint, browser and CDP telemetry, and named AI agents and crawlers. TLS JA3/JA4 and other signals it cannot measure are reported as unavailable rather than guessed."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How are bots and AI agents identified?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Named agents are recognized from their User-Agent and, when present, cryptographically verified RFC 9421 Web Bot Auth signatures checked against a reviewed Cloudflare Radar signer snapshot. An invalid signature does not grant a verified-bot identity, and missing signatures fail open."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does Intel System prove that a visitor is human?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. It reports an explainable bot and automation verdict with uncalibrated risk telemetry, not cryptographic proof of humanity. Identification confidence is a categorical tier rather than an invented percentage."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is visitor data shared with third parties?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Identity collection and scoring are first-party, with no third-party cookies or cross-site trackers. Optional server-side IP and network enrichment may query external providers, and private visit history is not publicly listed."
+                }
+              }
+            ]
+          }
+        ]
+      }
     </script>
   </head>
   <body class="bg-[#F8FAFC] text-[#0F172A] antialiased">

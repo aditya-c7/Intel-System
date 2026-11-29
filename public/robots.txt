@@ -6,35 +6,105 @@ Sitemap: https://intel.adityahq.me/sitemap.xml
 
 User-agent: GPTBot
 Allow: /
+
 User-agent: ChatGPT-User
 Allow: /
+
 User-agent: OAI-SearchBot
 Allow: /
+
 User-agent: ClaudeBot
 Allow: /
+
 User-agent: Claude-User
 Allow: /
+
 User-agent: Claude-SearchBot
 Allow: /
-User-agent: Googlebot
-Allow: /
-User-agent: Applebot
-Allow: /
+
 User-agent: PerplexityBot
 Allow: /
+
 User-agent: Perplexity-User
 Allow: /
-User-agent: Amazonbot
+
+User-agent: facebookexternalhit
 Allow: /
+
+User-agent: meta-webindexer
+Allow: /
+
+User-agent: meta-externalads
+Allow: /
+
+User-agent: meta-externalagent
+Allow: /
+
+User-agent: meta-externalfetcher
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Google-InspectionTool
+Allow: /
+
 User-agent: Bingbot
 Allow: /
-User-agent: CCBot
+
+User-agent: Applebot
 Allow: /
-User-agent: MistralAI-User
+
+User-agent: Applebot-Extended
 Allow: /
+
+User-agent: LinkedInBot
+Allow: /
+
+User-agent: Amazonbot
+Allow: /
+
 User-agent: Manus-User
 Allow: /
+
 User-agent: GrokBot
 Allow: /
+
 User-agent: GrokAgent
+Allow: /
+
+User-agent: MistralAI-User
+Allow: /
+
+User-agent: DuckAssistBot
+Allow: /
+
+User-agent: Duck.ai
+Allow: /
+
+User-agent: DuckDuckBot
+Allow: /
+
+User-agent: DuckDuckGo-Favicons-Bot
+Allow: /
+
+User-agent: Cohere-ai
+Allow: /
+
+User-agent: YouBot
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+User-agent: Slackbot
+Allow: /
+
+User-agent: Discordbot
+Allow: /
+
+User-agent: TelegramBot
 Allow: /

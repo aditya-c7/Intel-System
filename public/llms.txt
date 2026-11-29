@@ -25,12 +25,40 @@ collected first-party — there are no third-party cookies and no cross-site tra
 
 ## For AI agents and crawlers
 
-Named assistants and crawlers (GPTBot, ChatGPT-User, OAI-SearchBot, ClaudeBot, Claude-User,
-Claude-SearchBot, Googlebot, Applebot, PerplexityBot, Perplexity-User, Amazonbot, Bingbot,
-CCBot, MistralAI-User, Manus-User, GrokBot, GrokAgent) are detected and shown in the
-**Bot & Automation Detection** section. Identify yourself with your real User-Agent and sign
-requests with Web Bot Auth where available. See /agents.md for agent instructions and
-/robots.txt for the advisory crawl policy.
+### Named agents
+
+The following named assistants and crawlers are detected and shown in the
+**Bot & Automation Detection** section: GPTBot, ChatGPT-User, OAI-SearchBot, ClaudeBot,
+Claude-User, Claude-SearchBot, PerplexityBot, Perplexity-User, facebookexternalhit,
+meta-webindexer, meta-externalads, meta-externalagent, meta-externalfetcher, Googlebot,
+Google-Extended, Google-InspectionTool, Bingbot, Applebot, Applebot-Extended, LinkedInBot,
+Amazonbot, Manus-User, GrokBot, GrokAgent, MistralAI-User, DuckAssistBot, Duck.ai,
+DuckDuckBot, DuckDuckGo-Favicons-Bot, Cohere-ai, YouBot, CCBot, Slackbot, Discordbot,
+TelegramBot. Detection uses the real User-Agent and, when present, Web Bot Auth (RFC 9421)
+signatures. All agents are allowed by /robots.txt (`User-agent: * → Allow: /`); only the
+private history path is disallowed.
+
+### Machine-readable views
+
+- `GET /` with `Accept: text/markdown` returns a compact Markdown report of the current visit,
+  including live edge telemetry, instead of the HTML dashboard.
+- `GET /.well-known/search?q={query}` is the site search/discovery endpoint.
+
+### Discovery files
+
+- [/robots.txt](https://intel.adityahq.me/robots.txt) — advisory crawl policy.
+- [/llms.txt](https://intel.adityahq.me/llms.txt) — this overview.
+- [/agents.md](https://intel.adityahq.me/agents.md) — instructions for visiting agents.
+- [/sitemap.xml](https://intel.adityahq.me/sitemap.xml) — sitemap.
+- [/.well-known/search?q={query}](https://intel.adityahq.me/.well-known/search?q={query}) — search/discovery endpoint.
+
+### How to read the verdict
+
+- A "human" verdict means **no bot evidence was observed**; it is not cryptographic proof that
+  the visitor is a human.
+- "Signed" / verified status is limited to agents whose Web Bot Auth signatures verify against
+  the pinned or reviewed Cloudflare Radar signer snapshot. An absent or unverifiable signature
+  is not evidence of humanity, and unsigned traffic still fails open for admission.
 
 ## Privacy and contact
 
