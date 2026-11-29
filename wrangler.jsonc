@@ -57,7 +57,15 @@
   // Plain (non-secret) var: deployed Workers use it to verify the signed edge-geo header.
   // Vercel/local runs without this var keep the legacy (unverified) behavior.
   "vars": { "EDGE_GEO_VERIFY": "1" },
-  // Workers Builds runs `npx wrangler preview` for non-production branches; that command
-  // requires a previews block in this file. An empty block keeps production unchanged.
-  "previews": {}
+  // Workers Builds runs `npx wrangler preview` for non-production branches. Previews inherit
+  // nothing from production, so re-declare the var and DO binding here. No `script_name` means
+  // each preview gets an isolated namespace; migrations/assets/etc. stay top-level and shared.
+  "previews": {
+    "vars": { "EDGE_GEO_VERIFY": "1" },
+    "durable_objects": {
+      "bindings": [
+        { "name": "VISITOR_STORE", "class_name": "VisitorStore" }
+      ]
+    }
+  }
 }

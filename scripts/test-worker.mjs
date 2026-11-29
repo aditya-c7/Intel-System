@@ -99,6 +99,58 @@ try {
       `UNTRUSTED_FORWARD_HEADERS must list '${name}'`);
   }
 
+  // Deployment contract (static, read-only). wrangler.jsonc is JSONC: a naive // strip would
+  // also truncate the https:// URL in $schema, so walk the text and only drop // that starts
+  // outside a string literal. The preview environment must re-declare the plain var and the
+  // DO binding with no script_name (isolated namespace), while production must keep both.
+  const wranglerText = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+  const stripLineComments = text => {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (inString) {
+        out += char;
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') { inString = true; out += char; continue; }
+      if (char === '/' && text[i + 1] === '/') {
+        while (i < text.length && text[i] !== '\n') i++;
+        if (i < text.length) out += '\n';
+        continue;
+      }
+      out += char;
+    }
+    return out;
+  };
+  const wranglerConfig = JSON.parse(stripLineComments(wranglerText));
+
+  assert.equal(wranglerConfig.previews?.vars?.EDGE_GEO_VERIFY, '1',
+    'wrangler.jsonc previews.vars.EDGE_GEO_VERIFY must be "1"');
+  const previewBindings = wranglerConfig.previews?.durable_objects?.bindings;
+  assert.ok(Array.isArray(previewBindings),
+    'wrangler.jsonc previews.durable_objects.bindings must be an array');
+  const previewVisitorStore = previewBindings.find(binding => binding?.name === 'VISITOR_STORE');
+  assert.ok(previewVisitorStore,
+    'wrangler.jsonc previews.durable_objects.bindings must include VISITOR_STORE');
+  assert.equal(previewVisitorStore.class_name, 'VisitorStore',
+    'preview VISITOR_STORE binding must declare class_name "VisitorStore"');
+  assert.ok(!('script_name' in previewVisitorStore),
+    'preview VISITOR_STORE binding must not set script_name (preview-isolated namespace)');
+
+  assert.equal(wranglerConfig.vars?.EDGE_GEO_VERIFY, '1',
+    'wrangler.jsonc vars.EDGE_GEO_VERIFY must remain "1"');
+  const prodBindings = wranglerConfig.durable_objects?.bindings;
+  assert.ok(Array.isArray(prodBindings),
+    'wrangler.jsonc durable_objects.bindings must be an array');
+  assert.ok(prodBindings.some(binding =>
+    binding?.name === 'VISITOR_STORE' && binding?.class_name === 'VisitorStore'),
+    'wrangler.jsonc durable_objects.bindings must keep VISITOR_STORE / VisitorStore');
+
   const missing = await request('/api/not-found', { headers: { 'Sec-Fetch-Mode': 'navigate' } });
   assert.equal(missing.status, 404);
   assert.match(missing.headers.get('content-type'), /application\/json/);
