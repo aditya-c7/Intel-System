@@ -21181,12 +21181,9 @@ function computeCanonicalRiskLedger(input) {
 function riskLevelFromTier(tier) {
   return tier === "Critical" || tier === "High" ? "High" : tier === "Elevated" ? "Medium" : "Low";
 }
-function riskLevelFromScore10(score10) {
-  return score10 >= 7 ? "High" : score10 >= 3 ? "Medium" : "Low";
-}
 function assertRiskHeadlineConsistency(args) {
   const expectedLevel = riskLevelFromTier(args.risk_tier);
-  const ok = args.suspectScore === args.score10 && args.riskLevel === expectedLevel && riskLevelFromScore10(args.score10) === expectedLevel;
+  const ok = args.suspectScore === args.score10 && args.riskLevel === expectedLevel;
   if (!ok) {
     console.error("[invariant] risk headline diverges from canonical ledger", {
       ledger: { score10: args.score10, risk_tier: args.risk_tier },

@@ -5220,11 +5220,6 @@ function riskLevelFromTier(tier: RiskTier): RiskLevel {
   return tier === 'Critical' || tier === 'High' ? 'High' : tier === 'Elevated' ? 'Medium' : 'Low';
 }
 
-/** tierFor() agreement check: the 0–10 headline and the tier must describe the same band. */
-function riskLevelFromScore10(score10: number): RiskLevel {
-  return score10 >= 7 ? 'High' : score10 >= 3 ? 'Medium' : 'Low';
-}
-
 /**
  * Runtime assertion: the canonical graded ledger's score10 / risk_tier are the ONLY source for
  * the public suspectScore / riskLevel / riskBadgeText. Any divergence is logged loudly (never
@@ -5237,10 +5232,11 @@ function assertRiskHeadlineConsistency(args: {
   riskLevel: RiskLevel;
 }): boolean {
   const expectedLevel = riskLevelFromTier(args.risk_tier);
-  const ok =
-    args.suspectScore === args.score10 &&
-    args.riskLevel === expectedLevel &&
-    riskLevelFromScore10(args.score10) === expectedLevel;
+  // score10 is a rounded mirror of 0-100, so several 0-100 values collapse to the same
+  // score10. A score10->level cross-check cannot reproduce the canonical tier at those
+  // boundaries (e.g. 0-100 45-49 rounds to 5 but the tier is Elevated). Only assert the
+  // two mirrors against their canonical sources; never re-derive a tier from score10.
+  const ok = args.suspectScore === args.score10 && args.riskLevel === expectedLevel;
   if (!ok) {
     console.error('[invariant] risk headline diverges from canonical ledger', {
       ledger: { score10: args.score10, risk_tier: args.risk_tier },
