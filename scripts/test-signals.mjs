@@ -356,15 +356,21 @@ async function caseA(torExitIp) {
   check(id, 'HTTP 200', status === 200, '200', status);
   const ss = ssOf(json);
   const vpn = tilesOf(json).vpn || {};
-  check(id, 'vpn.status is "Tor Exit Node"', vpn.status === 'Tor Exit Node', 'Tor Exit Node', vpn.status);
+  // The public Tor bulk list changes over time: some listed relays are later classified as
+  // non-exit by DNSEL/Onionoo. Assert the server's own exit/non-exit classification is
+  // internally consistent instead of pinning a status that external data can flip.
+  const isExit = vpn.status === 'Tor Exit Node';
+  const isRelay = vpn.status === 'Tor Relay (Non-Exit)';
+  check(id, 'vpn.status is a Tor classification', isExit || isRelay, 'Tor Exit Node | Tor Relay (Non-Exit)', vpn.status);
+  const minScore = isExit ? 9 : 7;
   check(
     id,
-    'vpn.scoreOutOf10 is at least 9 for a Tor exit',
-    typeof vpn.scoreOutOf10 === 'number' && vpn.scoreOutOf10 >= 9,
-    '>= 9',
+    `vpn.scoreOutOf10 is at least ${minScore} for a Tor ${isExit ? 'exit' : 'relay'}`,
+    typeof vpn.scoreOutOf10 === 'number' && vpn.scoreOutOf10 >= minScore,
+    `>= ${minScore}`,
     vpn.scoreOutOf10
   );
-  check(id, 'torExitNode is true', ss.torExitNode === true, true, ss.torExitNode);
+  check(id, 'torExitNode matches the Tor classification', ss.torExitNode === isExit, isExit, ss.torExitNode);
 }
 
 async function caseB() {

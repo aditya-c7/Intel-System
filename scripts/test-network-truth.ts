@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import {
+  readEdgeGeoHeaders,
+  type EdgeGeoHeaders,
+  type EdgeGeoVerifier,
+} from '../src/lib/geoFallbacks.ts';
 import {
   checkLightDistance,
   describeNetFlags,
@@ -270,6 +276,165 @@ check('NT-R5', 'exclusions are scoped: VPN/DC/TOR evidence is never stripped by 
   assert.ok(NET_INTEL_META.exclusions.publicDnsResolvers.includes('8.8.8.8'));
   assert.equal(NET_INTEL_META.exclusions.cgnatCidr, '100.64.0.0/10');
   assert.match(NET_INTEL_META.exclusions.note, /BAD_IP\/PROXY/);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Additive: edge-geo `source:'hint'` is evidence only — never network truth    */
+/* -------------------------------------------------------------------------- */
+
+// The geo objects below are produced through the real injection seam
+// (`src/lib/geoFallbacks.ts`), so every trust state is exercised: a signed envelope
+// the verifier accepts, the same envelope read without a verifier (`source:'hint'`),
+// and a rejected MAC (`source:'unverified'`). The truth helpers never see any of it.
+const EDGE_GEO_SECRET = 'network-truth-isolation-secret';
+const edgeGeoVerifier: EdgeGeoVerifier = (payload, signature) =>
+  createHmac('sha256', EDGE_GEO_SECRET).update(payload).digest('hex') === signature;
+
+const HINT_GEO_PAYLOAD: Record<string, unknown> = {
+  v: 1,
+  country: 'US',
+  city: 'Ashburn',
+  latitude: '39.0438',
+  longitude: '-77.4874',
+  asn: '13335',
+  organization: 'Cloudflare, Inc.',
+  netFlags: '31', // every hostile bit set — must still be inert for network truth
+  netFlagsSources: 'vpn,dc,proxy,tor,bad_ip',
+};
+
+function edgeGeoHeader(payload: Record<string, unknown>, sig?: string): string {
+  // Signature last, exactly like the Worker: removing `sig` reproduces JSON.stringify(payload).
+  return encodeURIComponent(JSON.stringify(sig === undefined ? payload : { ...payload, sig }));
+}
+
+const signedPayloadText = JSON.stringify(HINT_GEO_PAYLOAD);
+const signedGeoHeader = edgeGeoHeader(
+  HINT_GEO_PAYLOAD,
+  createHmac('sha256', EDGE_GEO_SECRET).update(signedPayloadText).digest('hex')
+);
+
+const hintGeo = readEdgeGeoHeaders({ 'x-intel-edge-geo': edgeGeoHeader(HINT_GEO_PAYLOAD) });
+const signedGeo = readEdgeGeoHeaders({ 'x-intel-edge-geo': signedGeoHeader }, edgeGeoVerifier);
+const forgedGeo = readEdgeGeoHeaders(
+  { 'x-intel-edge-geo': edgeGeoHeader(HINT_GEO_PAYLOAD, '0'.repeat(64)) },
+  edgeGeoVerifier
+);
+
+const PROXY_BASE = {
+  classification: 'VPN',
+  provider: 'RelayCo',
+  last_seen: '2026-01-01',
+  percent_days_seen: 80,
+  source_tier: 'commercial',
+  confidence: 0.42,
+  coverage: 0.9,
+  nowMs: Date.parse('2026-01-20T00:00:00Z'),
+};
+
+/** Spread a decoded edge-geo object into an untrusted truth input without widening its type. */
+function withEdgeGeo<T extends object>(input: T, geo: EdgeGeoHeaders): T {
+  return { ...input, ...(geo as unknown as Record<string, unknown>) } as T;
+}
+
+check('NT-G1', 'edge-geo hint never changes RTT or transport truth', () => {
+  assert.equal(hintGeo.source, 'hint');
+  assert.equal(hintGeo.trusted, false);
+  assert.equal(hintGeo.netFlags, 31, 'the hint really carries the hostile flag bitmask');
+  assert.equal('edgeL4' in hintGeo, false, 'a geo hint carries no transport hint');
+  for (const base of [
+    { httpProtocol: 'HTTP/3', clientTcpRtt: 99, clientQuicRtt: 10 },
+    { httpProtocol: 'HTTP/2', clientTcpRtt: 42, clientQuicRtt: 7 },
+    { httpProtocol: '', clientTcpRtt: 42, clientQuicRtt: 7 },
+  ]) {
+    const expected = normalizeRtt(base);
+    assert.deepEqual(normalizeRtt(withEdgeGeo(base, hintGeo)), expected, `rtt geo=${hintGeo.source}`);
+  }
+  const quic = normalizeRtt({ httpProtocol: 'HTTP/3', clientTcpRtt: 99, clientQuicRtt: 10 });
+  assert.equal(quic.rtt_ms, 10);
+  assert.equal(quic.rtt_source, 'clientQuicRtt');
+  assert.equal(quic.rtt_transport, 'quic');
+  assert.equal(quic.status, 'measured');
+});
+
+check('NT-G2', 'edge-geo hint never changes proxy truth or its confidence', () => {
+  const expected = resolveProxyTruth(PROXY_BASE);
+  const withHint = resolveProxyTruth(withEdgeGeo(PROXY_BASE, hintGeo));
+  assert.deepEqual(withHint, expected, 'hint geo must be inert for proxy truth');
+  assert.equal(expected.confidence, 0.42);
+  assert.equal(withHint.confidence, expected.confidence);
+  assert.equal(expected.status, 'observed');
+  assert.equal(expected.recency_days, 19);
+  // netFlags:31 and source:'hint' cannot manufacture a proxy verdict.
+  const inert = { classification: 'unknown', confidence: 0.9, nowMs: PROXY_BASE.nowMs };
+  const inertExpected = resolveProxyTruth(inert);
+  assert.deepEqual(resolveProxyTruth(withEdgeGeo(inert, hintGeo)), inertExpected);
+  assert.equal(inertExpected.status, 'unknown');
+  assert.equal(inertExpected.confidence, 0.9);
+});
+
+check('NT-G3', 'edge-geo hint never changes light-distance truth', () => {
+  const base = { rttMs: 100, claimedDistanceKm: 5000, geoUncertaintyKm: 200 };
+  const expected = checkLightDistance(base);
+  assert.deepEqual(checkLightDistance(withEdgeGeo(base, hintGeo)), expected);
+  assert.equal(expected.check_status, 'ok');
+  assert.equal(expected.too_fast_for_distance, false);
+  assert.equal(expected.claimed_distance_km, 5000);
+  // Hint coordinates / accuracyRadius are never consumed as a distance claim.
+  const noRtt = { rttMs: 0 };
+  assert.deepEqual(checkLightDistance(withEdgeGeo(noRtt, hintGeo)), checkLightDistance(noRtt));
+});
+
+check('NT-G4', 'signed / hint / unverified geo stay separate from network truth', () => {
+  assert.equal(hintGeo.source, 'hint');
+  assert.equal(hintGeo.trusted, false);
+  assert.equal(signedGeo.trusted, true);
+  assert.equal(signedGeo.source, 'cloudflare');
+  assert.equal(forgedGeo.trusted, false);
+  assert.equal(forgedGeo.source, 'unverified');
+
+  const rttBase = { httpProtocol: 'HTTP/3', clientTcpRtt: 99, clientQuicRtt: 10 };
+  const lightBase = { rttMs: 100, claimedDistanceKm: 5000 };
+  const expectedRtt = normalizeRtt(rttBase);
+  const expectedProxy = resolveProxyTruth(PROXY_BASE);
+  const expectedLight = checkLightDistance(lightBase);
+  for (const geo of [hintGeo, signedGeo, forgedGeo]) {
+    assert.deepEqual(normalizeRtt(withEdgeGeo(rttBase, geo)), expectedRtt, `rtt geo=${geo.source}`);
+    assert.deepEqual(resolveProxyTruth(withEdgeGeo(PROXY_BASE, geo)), expectedProxy, `proxy geo=${geo.source}`);
+    assert.deepEqual(checkLightDistance(withEdgeGeo(lightBase, geo)), expectedLight, `light geo=${geo.source}`);
+  }
+  // No geo trust/origin field appears in a network-truth output object.
+  for (const result of [expectedRtt, expectedProxy, expectedLight]) {
+    const record = result as unknown as Record<string, unknown>;
+    for (const key of [
+      'source', 'trusted', 'verified', 'country', 'countryCode', 'latitude',
+      'longitude', 'asn', 'netFlags', 'netFlagsSources', 'isTorNetwork',
+    ]) {
+      assert.equal(key in record, false, `${key} leaked into network truth`);
+    }
+  }
+});
+
+check('NT-G5', 'truth outputs carry evidence fields only — no verdict or scoring fields', () => {
+  const rtt = normalizeRtt({ httpProtocol: 'HTTP/3', clientQuicRtt: 10 }) as unknown as Record<string, unknown>;
+  const proxy = resolveProxyTruth(PROXY_BASE) as unknown as Record<string, unknown>;
+  const light = checkLightDistance({ rttMs: 100, claimedDistanceKm: 5000 }) as unknown as Record<string, unknown>;
+  const pinned: Array<[string, Record<string, unknown>, string[]]> = [
+    ['rtt', rtt, ['label', 'rtt_ms', 'rtt_source', 'rtt_transport', 'status']],
+    ['proxy', proxy, ['classification', 'confidence', 'coverage', 'last_seen', 'note', 'percent_days_seen', 'provider', 'recency_bucket', 'recency_days', 'source_tier', 'status']],
+    ['light', light, ['check_status', 'claimed_distance_km', 'floor_rtt_ms', 'note', 'tolerance_ms', 'too_fast_for_distance']],
+  ];
+  const forbidden = [
+    'verdict', 'score', 'risk', 'risk_score', 'tier', 'decision',
+    'is_vpn', 'isVpn', 'is_proxy', 'isProxy', 'is_bot', 'isBot', 'block', 'escalate',
+  ];
+  for (const [name, record, keys] of pinned) {
+    assert.deepEqual(Object.keys(record).sort(), keys, `${name} exact shape`);
+    for (const key of forbidden) assert.equal(key in record, false, `${name}.${key}`);
+  }
+  // Proxy confidence is source quality, never a probability/score; RTT/light have none.
+  assert.equal(typeof proxy.confidence, 'number');
+  assert.equal('confidence' in rtt, false);
+  assert.equal('confidence' in light, false);
 });
 
 console.log(`\nnetwork-truth: ${passed} passed, ${failed} failed`);

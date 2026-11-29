@@ -15,7 +15,7 @@ import { countryAnchor, isCoordinateConsistentWithCountry } from './countryGeo';
 
 export type EdgeHeaderBag = Record<string, string | string[] | undefined>;
 
-export type EdgeGeoSource = 'vercel' | 'cloudflare' | 'none' | 'unverified';
+export type EdgeGeoSource = 'vercel' | 'cloudflare' | 'none' | 'unverified' | 'hint';
 
 export interface EdgeGeoHeaders {
   city: string;
@@ -62,12 +62,18 @@ export interface EdgeGeoHeaders {
   netFlagsSources: string;
   /**
    * True ONLY when `x-intel-edge-geo` carried a signature that the caller-supplied verifier
-   * accepted. A raw platform header (Vercel / Cloudflare) or an unverified signed header is
-   * always false: `trusted` is the single flag downstream code must gate any verification
-   * claim (`isIpVerified` / `isLocationVerified`) on.
+   * accepted. Raw platform headers (Vercel / Cloudflare), unsigned Worker payloads, signed
+   * envelopes read without a verifier, and rejected signed envelopes are always false:
+   * `trusted` is the single flag downstream code must gate any verification claim
+   * (`isIpVerified` / `isLocationVerified`) on.
    */
   trusted: boolean;
-  /** `unverified` means a signed header was present but could not be authenticated. */
+  /**
+   * `unverified` = a signed header was present but could not be authenticated (all fields
+   * blanked, fail closed). `hint` = an unsigned Worker payload, or a signed envelope read
+   * without a verifier: the fields are decoded for callers as evidence only and are NEVER
+   * trusted, merged, scored or used for a verdict.
+   */
   source: EdgeGeoSource;
 }
 
@@ -245,10 +251,11 @@ function parseLng(raw: string): number | null {
 
 /**
  * Parses the sealed `netFlags` bitmask (VPN=1, DC=2, PROXY=4, TOR=8, BAD_IP=16).
- * Accepts a numeric string or a plain number; `0` is a VALID value (the IP is
+ * Accepts a numeric string or a plain number — the Worker seals a NUMBER, so callers must
+ * pass the raw field value, not a text-only accessor. `0` is a VALID value (the IP is
  * known-unlisted) and is preserved — only absent/malformed input yields null.
  */
-function parseNetFlags(raw: string | null | undefined): number | null {
+function parseNetFlags(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const value = typeof raw === 'number' ? raw : Number.parseInt(String(raw).trim(), 10);
   if (!Number.isInteger(value) || value < 0 || value > 31) return null;
@@ -436,11 +443,12 @@ export function verifyEdgeGeoPayload(
 /**
  * Decodes the `x-intel-edge-geo` header.
  *
- * SECURITY / BACKWARD COMPATIBILITY WARNING: when `verify` is OMITTED this function only
- * JSON-decodes the header — it performs NO authentication whatsoever. On Node/Vercel ingress
- * any client can set this header, so the unauthenticated form is unsafe for production. It is
- * retained ONLY so legacy callers keep working; new code must pass the verifier (or call
- * `verifyEdgeGeoPayload` directly) and must gate every downstream trust claim on `verified`.
+ * SECURITY: when `verify` is OMITTED this function only JSON-decodes the header — it performs
+ * NO authentication whatsoever. On Node/Vercel ingress any client can set this header, so the
+ * unauthenticated form is unsafe as a trust claim. Its decoded fields are `hint` evidence only:
+ * callers may inspect them, but they must NEVER be trusted or influence scoring, verdicts or
+ * the edge merge. New code must pass the verifier (or call `verifyEdgeGeoPayload` directly) and
+ * must gate every downstream trust claim on `verified`.
  */
 function parseEdgeGeoPayload(raw: string, verify?: EdgeGeoVerifier): EdgeGeoPayload | null {
   if (!raw) return null;
@@ -515,15 +523,23 @@ function hasEdgeGeoSignature(payload: EdgeGeoPayload): boolean {
 }
 
 /**
- * Reads edge geolocation.
+ * Reads edge geolocation, distinguishing authenticated origin from unverified hints.
  *
- * SECURITY: `x-intel-edge-geo` is normally an UNSIGNED envelope that the Worker builds from
- * `request.cf` (the trust boundary is the Worker stamping the header, not a MAC). A signed
- * envelope is also supported: when a reserved MAC field is present, it is accepted ONLY if the
- * caller-supplied `verify` accepts it; a present-but-failing or unverifiable signature is
- * discarded wholesale (all fields blank, source `unverified`) so no forged value escapes.
- * Unsigned payloads keep the original decode path and all edge fields (country, coordinates,
- * ASN, Tor) with the original `trusted: true, source: 'cloudflare'` result.
+ * Origin semantics:
+ *  1. Signed envelope + caller-supplied verifier that accepts the MAC → the full-trust mapping
+ *     (`trusted: true`, `source: 'cloudflare'`); every field is parsed as before.
+ *  2. Signed envelope + verifier that rejects (or throws on) the MAC → fail closed with
+ *     `unverifiedEdgeGeo()`; all fields are blank so no forged value escapes.
+ *  3. Signed envelope + NO verifier supplied → treated as unsigned/hint: fields are parsed,
+ *     but `trusted: false` and `source: 'hint'`.
+ *  4. Unsigned Worker payload → fields are parsed as before, but `trusted: false` and
+ *     `source: 'hint'`. The values stay available to callers as evidence only and must never
+ *     be used for scoring, trust or verdicts.
+ *  5. Malformed / non-object header → ignored; fall through to the raw Vercel / Cloudflare
+ *     headers exactly as before signature support existed.
+ *
+ * Only case 1 yields `trusted: true`. The reserved MAC fields and `verifyEdgeGeoPayload` are
+ * never bypassed: an unauthenticated header can never claim verification.
  */
 export function readEdgeGeoHeaders(
   headers: EdgeHeaderBag,
@@ -531,58 +547,74 @@ export function readEdgeGeoHeaders(
 ): EdgeGeoHeaders {
   const rawSigned = headerValue(headers, ['x-intel-edge-geo']);
   if (rawSigned) {
+    // Decode without verification first, only to tell a signed envelope from an unsigned
+    // Worker payload. No value from this decode is trusted until the verifier accepts it.
     const plainPayload = parseEdgeGeoPayload(rawSigned);
     const signedEnvelope = plainPayload ? hasEdgeGeoSignature(plainPayload) : false;
-    // A signature field that cannot be verified fails closed. A normal unsigned Worker
-    // payload is parsed the legacy way regardless of whether a verifier was supplied.
-    const signedPayload = signedEnvelope
-      ? verify
-        ? parseEdgeGeoPayload(rawSigned, verify)
-        : null
-      : plainPayload;
-    if (signedEnvelope && !signedPayload) return unverifiedEdgeGeo();
-    if (signedPayload) {
-      const rawCountry = payloadText(signedPayload, 'country');
+
+    let payload: EdgeGeoPayload | null = null;
+    let trusted = false;
+    if (signedEnvelope && verify) {
+      // A reserved MAC is present: only the caller-supplied verifier can establish origin.
+      const verifiedPayload = parseEdgeGeoPayload(rawSigned, verify);
+      if (!verifiedPayload) return unverifiedEdgeGeo(); // rejected signature -> fail closed
+      payload = verifiedPayload;
+      trusted = true;
+    } else {
+      // Unsigned Worker payload, or signed envelope with no verifier: parse the fields as a
+      // `hint` for callers, but never as verification evidence.
+      payload = plainPayload;
+    }
+    if (payload) {
+      const rawCountry = payloadText(payload, 'country');
       const isTorNetwork = /^t1$/i.test(rawCountry);
       const countryCode = normalizeCountryCode(rawCountry);
-      const city = decodeCity(payloadText(signedPayload, 'city'));
-      const region = payloadText(signedPayload, 'region');
-      const regionCode = payloadAnyText(signedPayload, ['regionCode', 'region_code']);
-      const continent = payloadAnyText(signedPayload, [
+      const city = decodeCity(payloadText(payload, 'city'));
+      const region = payloadText(payload, 'region');
+      const regionCode = payloadAnyText(payload, ['regionCode', 'region_code']);
+      const continent = payloadAnyText(payload, [
         'continent',
         'continentCode',
         'continent_code',
       ]);
-      const timezone = payloadText(signedPayload, 'timezone');
-      const postalCode = payloadAnyText(signedPayload, ['postalCode', 'postal_code']);
-      const accuracyRadius = payloadAccuracyRadius(signedPayload);
+      const timezone = payloadText(payload, 'timezone');
+      const postalCode = payloadAnyText(payload, ['postalCode', 'postal_code']);
+      const accuracyRadius = payloadAccuracyRadius(payload);
       const asnNetwork = parseAsnNetwork(
-        payloadAnyText(signedPayload, ['asnNetwork', 'asn_network'])
+        payloadAnyText(payload, ['asnNetwork', 'asn_network'])
       );
+      // The Worker seals `netFlags` as a NUMBER, so a text-only accessor would erase it.
+      // Read the raw field defensively: a hostile getter must never make this function throw.
+      let netFlags: number | null = null;
+      try {
+        netFlags = parseNetFlags(payload.netFlags);
+      } catch {
+        netFlags = null;
+      }
       return {
         city: isMissingGeoValue(city) ? '' : city,
         region: isMissingGeoValue(region) ? '' : region,
         country: countryNameFromCode(countryCode),
         countryCode,
         timezone: isMissingGeoValue(timezone) ? '' : timezone,
-        latitude: parseLat(payloadText(signedPayload, 'latitude')),
-        longitude: parseLng(payloadText(signedPayload, 'longitude')),
-        asn: normalizeAsnLabel(payloadText(signedPayload, 'asn')),
-        organization: payloadText(signedPayload, 'organization'),
+        latitude: parseLat(payloadText(payload, 'latitude')),
+        longitude: parseLng(payloadText(payload, 'longitude')),
+        asn: normalizeAsnLabel(payloadText(payload, 'asn')),
+        organization: payloadText(payload, 'organization'),
         postalCode: isMissingGeoValue(postalCode) ? '' : postalCode,
         regionCode: isMissingGeoValue(regionCode) ? '' : regionCode,
         continent: isMissingGeoValue(continent) ? '' : continent,
         accuracyRadius,
         asnNetwork,
         isTorNetwork,
-        netFlags: parseNetFlags(payloadText(signedPayload, 'netFlags')),
-        netFlagsSources: payloadText(signedPayload, 'netFlagsSources'),
-        trusted: true,
-        source: 'cloudflare',
+        netFlags,
+        netFlagsSources: payloadText(payload, 'netFlagsSources'),
+        trusted,
+        source: trusted ? 'cloudflare' : 'hint',
       };
     }
-    // Malformed / non-object header with no signature: ignore it and fall through to the
-    // raw Vercel / Cloudflare headers, exactly as before the signature support existed.
+    // Malformed / non-object header: nothing was decoded, so ignore it and fall through to
+    // the raw Vercel / Cloudflare headers, exactly as before the signature support existed.
   }
 
   const vercelCountryCode = headerValue(headers, [
@@ -665,6 +697,7 @@ export function readEdgeGeoHeaders(
     // net-intel table — only the Worker's sealed payload does. Honest null here.
     netFlags: null,
     netFlagsSources: '',
+    // Raw platform headers are unauthenticated here: exposed as evidence only, never trusted.
     trusted: false,
     source,
   };
@@ -850,25 +883,24 @@ export type MergedLocationInfo = LocationInfo & {
 /**
  * Field-level merge of an edge-header geo result onto a provider-resolved location.
  *
- * Trust order follows the evidence: the edge country comes from `request.cf`, which the
- * client cannot forge, so it always wins. Provider city/region/coordinates are only kept
- * when they agree with that country; a coordinate that falls outside the reported country
- * is discarded rather than plotted.
+ * Only MAC-verified Worker evidence (`trusted === true`, `source: 'cloudflare'`) is merged.
+ * `hint` values — unsigned Worker payloads or signed envelopes read without a verifier — are
+ * decoded for callers as evidence only: they are ignored here and never influence scoring,
+ * verdicts or numeric results. `unverified` headers are blanked upstream and ignored too.
+ * There is never a partial merge of untrusted edge fields.
  *
- * A `x-intel-edge-geo` header whose MAC was not verified is reported with source
- * `unverified` and blank fields. Every edge-derived value is ignored in that case — there is
- * no partial merge. Verified Worker payloads and the raw platform-header fallback keep their
- * exact prior merge behavior.
+ * For trusted edge evidence the field-level order is unchanged: the edge country comes from
+ * `request.cf`; provider city/region/coordinates are kept only when they agree with that
+ * country, and a coordinate outside the reported country is discarded rather than plotted.
  */
 export function mergeLocationWithEdge(
   location: LocationInfo,
   edge: EdgeGeoHeaders
 ): MergedLocationInfo {
   const extras = location as LocationInfo & ProviderGeoExtras;
-  // Verified Worker payloads are `trusted: true`; raw Vercel / Cloudflare fallback headers
-  // keep their historical merge role. Only the explicit `unverified` source — a forged or
-  // unauthenticated signed header — is discarded in full.
-  const edgeUsable = edge.trusted === true || edge.source !== 'unverified';
+  // `trusted` is the single gate: only a MAC-accepted Worker payload may contribute. `hint`
+  // values are evidence only, and `unverified` headers are blanked by readEdgeGeoHeaders().
+  const edgeUsable = edge.trusted === true;
   const edgeCountryCode = edgeUsable ? normalizeCountryCode(edge.countryCode) : '';
   const edgeCountry = edgeUsable ? edge.country : '';
   const edgeAsn = edgeUsable ? edge.asn : '';
@@ -933,9 +965,9 @@ export function mergeLocationWithEdge(
     longitude = null;
   }
 
-  // Edge coordinates are applied only when the edge evidence is usable: a verified Worker
-  // payload or the historical raw-platform fallback. Forged signed headers are blanked by
-  // readEdgeGeoHeaders() and excluded by `edgeUsable` above, so nothing partially merges.
+  // Edge coordinates are applied only when the edge evidence is trusted: a MAC-verified
+  // Worker payload. Hints and unverified headers are excluded by `edgeUsable` above, so
+  // nothing untrusted partially merges.
   if (
     latitude === null &&
     edgeLatitude !== null &&

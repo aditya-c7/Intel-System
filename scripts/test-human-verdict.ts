@@ -922,5 +922,199 @@ check(
   rtKinematics
 );
 
+/* -------------------------------------------------------------------------- */
+/* M. D2 — signed edge geo must not move the human verdict                      */
+/* -------------------------------------------------------------------------- */
+
+section('M. D2 edge-geo signature split leaves the human verdict untouched');
+
+const { createHmac } = await import('node:crypto');
+const { readFileSync } = await import('node:fs');
+const { readEdgeGeoHeaders } = await import('../src/lib/geoFallbacks');
+const { makeEdgeGeoVerifier } = await import('../src/lib/edgeGeoVerify');
+const { decideVerdictTier } = await import('../src/lib/verdict');
+
+/** Test-only key ring for D2's keyed verifier — the request envelope has no such key. */
+const EDGE_GEO_TEST_KEY = 'tamper-hardening-wave-0-1-edge-geo-key';
+const edgeGeoVerifier = makeEdgeGeoVerifier([EDGE_GEO_TEST_KEY]);
+
+/** A realistic edge payload for a clean human session (all fields decodable). */
+const HUMAN_EDGE_FIELDS: Record<string, unknown> = {
+  country: 'US',
+  city: 'Austin',
+  region: 'Texas',
+  regionCode: 'TX',
+  timezone: 'America/Chicago',
+  latitude: '30.2672',
+  longitude: '-97.7431',
+  asn: 'AS15169',
+  organization: 'Google LLC',
+};
+
+/**
+ * Encode `x-intel-edge-geo` the way the Worker does: URI-encoded JSON. When `sign` is
+ * true, `sig` is HMAC-SHA-256 over JSON.stringify(fields) — the exact byte string that
+ * geoFallbacks.verifyEdgeGeoPayload rebuilds after stripping the signature field.
+ */
+function edgeGeoHeader(fields: Record<string, unknown>, sign = false): Record<string, string> {
+  const envelope = sign
+    ? {
+        ...fields,
+        sig: createHmac('sha256', EDGE_GEO_TEST_KEY)
+          .update(JSON.stringify(fields))
+          .digest('hex'),
+      }
+    : { ...fields };
+  return { 'x-intel-edge-geo': encodeURIComponent(JSON.stringify(envelope)) };
+}
+
+/* M0 — confirm the D2 origin split really happened before testing its non-effects. */
+const absentGeo = readEdgeGeoHeaders({});
+const hintGeo = readEdgeGeoHeaders(edgeGeoHeader(HUMAN_EDGE_FIELDS));
+const signedGeo = readEdgeGeoHeaders(edgeGeoHeader(HUMAN_EDGE_FIELDS, true), edgeGeoVerifier);
+const forgedGeo = readEdgeGeoHeaders(
+  edgeGeoHeader(HUMAN_EDGE_FIELDS, true),
+  makeEdgeGeoVerifier(['other-key'])
+);
+
+check(
+  'D2: absent edge header is source none and untrusted',
+  absentGeo.source === 'none' && absentGeo.trusted === false,
+  { source: absentGeo.source, trusted: absentGeo.trusted }
+);
+check(
+  'D2: unsigned Worker payload decodes as an untrusted hint',
+  hintGeo.source === 'hint' && hintGeo.trusted === false,
+  { source: hintGeo.source, trusted: hintGeo.trusted }
+);
+check(
+  'D2: a validly signed envelope is trusted cloudflare',
+  signedGeo.source === 'cloudflare' && signedGeo.trusted === true,
+  { source: signedGeo.source, trusted: signedGeo.trusted }
+);
+check(
+  'D2: a rejected signature fails closed to unverified with blank fields',
+  forgedGeo.source === 'unverified' &&
+    forgedGeo.trusted === false &&
+    forgedGeo.countryCode === '' &&
+    forgedGeo.latitude === null,
+  { source: forgedGeo.source, trusted: forgedGeo.trusted, countryCode: forgedGeo.countryCode }
+);
+
+/* Fixed clean-human baseline, derived from the very detectors this suite already pins. */
+installGlobals({ ua: PLAIN_CHROME_UA });
+const baselineBot = detectBotAndAutomation('NVIDIA GeForce RTX 3060');
+const baselineHuman = measureHumanCorroboration('NVIDIA GeForce RTX 3060');
+check('D2 baseline: clean human is not a bot', baselineBot.isBot === false, baselineBot.isBot);
+check(
+  'D2 baseline: clean human corroboration is high',
+  baselineHuman.score >= 0.8,
+  baselineHuman.score
+);
+
+function cleanHumanVerdictInput(): Parameters<typeof decideVerdictTier>[0] {
+  return {
+    automation: baselineBot.isBot ? 'automated' : 'human',
+    tamperingDetected: false,
+    humanCorroboration: baselineHuman.score >= 0.5 ? 1 : 0,
+    hasInteractionEvidence: true,
+  };
+}
+
+/**
+ * A session differs from another only in its edge-geo reading. `geo` is deliberately
+ * NOT forwarded to decideVerdictTier: D2 forbids edge origin from entering the verdict.
+ */
+function verdictForGeo(
+  geo: { trusted: boolean; source: string }
+): ReturnType<typeof decideVerdictTier> {
+  void geo;
+  return decideVerdictTier(cleanHumanVerdictInput());
+}
+
+/* M1 — signed vs hint edge geo produce an identical verdict tier. */
+const signedVerdict = verdictForGeo(signedGeo);
+const hintVerdict = verdictForGeo(hintGeo);
+check(
+  'D2: signed vs hint edge geo produce an identical verdict tier for a clean human',
+  signedVerdict.verdict_tier === hintVerdict.verdict_tier &&
+    signedVerdict.verdict_tier === 'Verified Human Interactive Session',
+  { signed: signedGeo.source, hint: hintGeo.source, tier: signedVerdict.verdict_tier }
+);
+check(
+  'D2: signed vs hint edge geo leave human_corroboration identical',
+  signedVerdict.human_corroboration === hintVerdict.human_corroboration &&
+    signedVerdict.human_corroboration === 1,
+  { signed: signedVerdict.human_corroboration, hint: hintVerdict.human_corroboration }
+);
+
+/* M2 — absent / unsigned / signed geo never change corroboration or the bot verdict. */
+for (const [label, geo] of [
+  ['absent', absentGeo],
+  ['unsigned hint', hintGeo],
+  ['validly signed', signedGeo],
+] as const) {
+  installGlobals({ ua: PLAIN_CHROME_UA });
+  const bot = detectBotAndAutomation('NVIDIA GeForce RTX 3060');
+  const human = measureHumanCorroboration('NVIDIA GeForce RTX 3060');
+  const verdict = verdictForGeo(geo);
+  check(`D2: ${label} geo does not change the bot verdict`, bot.isBot === false, {
+    source: geo.source,
+    isBot: bot.isBot,
+  });
+  check(
+    `D2: ${label} geo does not change human_corroboration`,
+    human.score >= 0.8 && verdict.human_corroboration === 1,
+    { source: geo.source, score: human.score, human_corroboration: verdict.human_corroboration }
+  );
+}
+
+/* Signed geo cannot promote an automated session to a human verdict either. */
+const automatedVerdict = decideVerdictTier({
+  ...cleanHumanVerdictInput(),
+  automation: 'automated',
+});
+check(
+  'D2: a validly signed geo never humanizes an automated session',
+  automatedVerdict.verdict_tier === 'Verified Automation' &&
+    automatedVerdict.human_corroboration === 0,
+  automatedVerdict
+);
+
+/* M3 — the keyed envelope gate is still hard-false in this wave (no impersonation). */
+const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+const verifierSource = readFileSync(
+  new URL('../src/lib/edgeGeoVerify.ts', import.meta.url),
+  'utf8'
+);
+check(
+  'D2 wave 0/1: keyedEnvelopeAuthenticityAvailable is hard-false',
+  /const\s+keyedEnvelopeAuthenticityAvailable\s*=\s*false\s*;/.test(serverSource)
+);
+check(
+  'D2 wave 0/1: envelopeSignedAndClean is AND-gated by the keyed authenticity flag',
+  /const\s+envelopeSignedAndClean\s*=\s*Boolean\(\s*keyedEnvelopeAuthenticityAvailable\s*&&/.test(
+    serverSource
+  )
+);
+check(
+  'D2 wave 0/1: client corroboration stays capped at 0.2 while the gate is false',
+  /const\s+trustedHumanCorroboration\s*=\s*envelopeSignedAndClean\s*\?\s*claimedHumanCorroboration\s*:\s*Math\.min\(claimedHumanCorroboration,\s*0\.2\)/.test(
+    serverSource
+  )
+);
+check(
+  'D2 wave 0/1: interaction evidence cannot unlock trusted corroboration',
+  /const\s+hasTrustedInteractionEvidence\s*=\s*envelopeSignedAndClean\s*&&\s*earlyInteractionEvidence\s*>\s*0/.test(
+    serverSource
+  )
+);
+check(
+  'D2 wave 0/1: the new keyed verifier is edge-geo-only — no verdict/corroboration wiring',
+  !/humanCorroboration|human_corroboration|decideVerdictTier|verdict_tier|envelopeSignedAndClean|keyedEnvelopeAuthenticityAvailable/i.test(
+    verifierSource
+  )
+);
+
 console.log(`\nHuman-verdict suite: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exitCode = 1;

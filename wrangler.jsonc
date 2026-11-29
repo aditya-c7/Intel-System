@@ -54,6 +54,9 @@
     }
   ],
   "observability": { "enabled": true },
+  // Plain (non-secret) var: deployed Workers use it to verify the signed edge-geo header.
+  // Vercel/local runs without this var keep the legacy (unverified) behavior.
+  "vars": { "EDGE_GEO_VERIFY": "1" },
   // Workers Builds runs `npx wrangler preview` for non-production branches; that command
   // requires a previews block in this file. An empty block keeps production unchanged.
   "previews": {}

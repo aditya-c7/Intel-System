@@ -22,6 +22,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { composeBotVerdict } from '../src/server/agents/botVerifier';
 import { buildGradedRiskLedger } from '../src/lib/riskLedger';
 import { enrichNetwork } from '../src/server/network/asnEnricher';
+import { createHmac } from 'node:crypto';
+import { makeEdgeGeoVerifier } from '../src/lib/edgeGeoVerify';
+import {
+  countryNameFromCode,
+  mergeLocationWithEdge,
+  readEdgeGeoHeaders,
+  type EdgeGeoHeaders,
+} from '../src/lib/geoFallbacks';
+import { evidenceScoreToTier, scoreConfidence } from '../src/server/identity/confidenceScorer';
+import type { LocationInfo } from '../src/types/visitor';
 
 /* -------------------------------------------------------------------------- */
 /* Fixture types                                                                */
@@ -546,6 +556,7 @@ async function run(): Promise<void> {
   }
 
   await runWiringRegressions();
+  await runEdgeGeoTrustRegressions();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -670,6 +681,263 @@ async function runWiringRegressions(): Promise<void> {
     'an ASN without an organization never fabricates the edge tier',
     asnOnly.source !== 'edge',
     asnOnly
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Edge-geo trust regressions — D2 signed-envelope contract                    */
+/*                                                                              */
+/* In-file fixtures (the frozen JSON fixture is out of scope here) pin the      */
+/* tamper-hardening promises: only a MAC-accepted Worker payload may claim       */
+/* verification; an unsigned envelope stays a hint; a rejected MAC blanks        */
+/* everything; and geo trust is not a scoring / tier / verdict input.           */
+/* Pure helpers only: createHmac is computation, never I/O.                      */
+/* -------------------------------------------------------------------------- */
+
+async function runEdgeGeoTrustRegressions(): Promise<void> {
+  section('EDGE-GEO TRUST — hint, MAC tampering, authenticated geo, score/verdict parity');
+
+  const EDGE_GEO_SECRET = 'p0-tamper-hardening-edge-geo-secret';
+  const verifyEdgeGeo = makeEdgeGeoVerifier([EDGE_GEO_SECRET]);
+
+  // Same envelope shape as the Worker / the D2 fixture: sign JSON.stringify(payload)
+  // first, then append the signature field last so the verifier rebuilds the exact bytes.
+  const signEdgeGeo = (payload: Record<string, unknown>): string =>
+    createHmac('sha256', EDGE_GEO_SECRET).update(JSON.stringify(payload)).digest('hex');
+  const encodeEdgeGeo = (payload: Record<string, unknown>, sig?: string): string =>
+    encodeURIComponent(JSON.stringify(sig === undefined ? payload : { ...payload, sig }));
+
+  const GEO_PAYLOAD: Record<string, unknown> = {
+    v: 1,
+    country: 'NL',
+    city: 'Amsterdam',
+    latitude: '52.3676',
+    longitude: '4.9041',
+    asn: '15169',
+    organization: 'Google LLC',
+    netFlags: 8,
+    netFlagsSources: 'p0-tamper-hardening-feed',
+  };
+  const TOR_PAYLOAD: Record<string, unknown> = {
+    v: 1,
+    country: 'T1',
+    latitude: '52.3676',
+    longitude: '4.9041',
+    asn: '15169',
+    netFlags: 8,
+  };
+
+  // Exact fail-closed shape of unverifiedEdgeGeo(): every field blanked, source unverified.
+  const blankUnverified = {
+    city: '',
+    region: '',
+    country: '',
+    countryCode: '',
+    timezone: '',
+    latitude: null,
+    longitude: null,
+    asn: '',
+    organization: '',
+    postalCode: '',
+    regionCode: '',
+    continent: '',
+    accuracyRadius: null,
+    asnNetwork: '',
+    netFlags: null,
+    netFlagsSources: '',
+    isTorNetwork: false,
+    trusted: false,
+    source: 'unverified',
+  } satisfies EdgeGeoHeaders;
+
+  // A provider-less baseline: no country, no coords, no verification of its own.
+  const baselineLocation: LocationInfo = {
+    publicIp: '198.51.100.10',
+    city: '',
+    region: '',
+    country: '',
+    countryCode: '',
+    latitude: null,
+    longitude: null,
+    isp: '',
+    org: '',
+    asn: '',
+    isVpnOrHosting: false,
+    isIpVerified: false,
+    isLocationVerified: false,
+  };
+
+  /* 1 — unsigned edge payload is a hint: values decode, but no verification claim. */
+  const unsignedEdge = readEdgeGeoHeaders({
+    'x-intel-edge-geo': encodeEdgeGeo(GEO_PAYLOAD),
+  });
+  wiringCheck(
+    'edge-geo: unsigned payload is an untrusted hint with decodable geo evidence',
+    unsignedEdge.trusted === false &&
+      unsignedEdge.source === 'hint' &&
+      unsignedEdge.countryCode === 'NL' &&
+      unsignedEdge.latitude === 52.3676 &&
+      unsignedEdge.asn === 'AS15169',
+    unsignedEdge
+  );
+  const hintMerged = mergeLocationWithEdge(baselineLocation, unsignedEdge);
+  wiringCheck(
+    'edge-geo: a hint cannot mint isIpVerified/isLocationVerified or edge-sourced location',
+    hintMerged.isIpVerified === false &&
+      hintMerged.isLocationVerified === false &&
+      hintMerged.countryCode === '' &&
+      hintMerged.city === 'Unknown' &&
+      hintMerged.asn === '' &&
+      hintMerged.isTor === false &&
+      hintMerged.isTorExit === false &&
+      hintMerged.locationSource === 'provider',
+    hintMerged
+  );
+  const signedWithoutVerifier = readEdgeGeoHeaders({
+    'x-intel-edge-geo': encodeEdgeGeo(GEO_PAYLOAD, signEdgeGeo(GEO_PAYLOAD)),
+  });
+  wiringCheck(
+    'edge-geo: signed envelope read without a verifier degrades to hint, never trusted',
+    signedWithoutVerifier.trusted === false &&
+      signedWithoutVerifier.source === 'hint' &&
+      signedWithoutVerifier.countryCode === 'NL',
+    signedWithoutVerifier
+  );
+
+  /* 2 — rejected MAC fails closed: every field blanked, no raw-header fallthrough. */
+  const forgedEdge = readEdgeGeoHeaders(
+    {
+      'x-intel-edge-geo': encodeEdgeGeo(GEO_PAYLOAD, '0'.repeat(64)),
+      'x-vercel-ip-country': 'US',
+      'x-vercel-ip-latitude': '40.7128',
+    },
+    verifyEdgeGeo
+  );
+  const forgedRecord = forgedEdge as unknown as Record<string, unknown>;
+  wiringCheck(
+    'edge-geo: bad MAC rejects directly and blanks every field (no raw fallthrough)',
+    verifyEdgeGeo(JSON.stringify(GEO_PAYLOAD), '0'.repeat(64)) === false &&
+      Object.keys(forgedEdge).length === Object.keys(blankUnverified).length &&
+      Object.entries(blankUnverified).every(([key, value]) => forgedRecord[key] === value),
+    forgedEdge
+  );
+  const forgedTor = readEdgeGeoHeaders(
+    { 'x-intel-edge-geo': encodeEdgeGeo(TOR_PAYLOAD, 'f'.repeat(64)) },
+    verifyEdgeGeo
+  );
+  wiringCheck(
+    'edge-geo: a forged MAC cannot smuggle a Tor flag',
+    forgedTor.trusted === false &&
+      forgedTor.source === 'unverified' &&
+      forgedTor.isTorNetwork === false,
+    forgedTor
+  );
+
+  /* 3 — accepted MAC preserves geo, ASN and the Tor sentinel under full trust. */
+  const signedGeo = readEdgeGeoHeaders(
+    { 'x-intel-edge-geo': encodeEdgeGeo(GEO_PAYLOAD, signEdgeGeo(GEO_PAYLOAD)) },
+    verifyEdgeGeo
+  );
+  wiringCheck(
+    'edge-geo: valid MAC is trusted with cloudflare source',
+    verifyEdgeGeo(JSON.stringify(GEO_PAYLOAD), signEdgeGeo(GEO_PAYLOAD)) === true &&
+      signedGeo.trusted === true &&
+      signedGeo.source === 'cloudflare',
+    signedGeo
+  );
+  wiringCheck(
+    'edge-geo: valid MAC preserves country, coordinates, ASN and sealed net-intel fields',
+    signedGeo.countryCode === 'NL' &&
+      signedGeo.country === countryNameFromCode('NL') &&
+      signedGeo.city === 'Amsterdam' &&
+      signedGeo.latitude === 52.3676 &&
+      signedGeo.longitude === 4.9041 &&
+      signedGeo.asn === 'AS15169' &&
+      signedGeo.organization === 'Google LLC' &&
+      signedGeo.netFlags === 8 &&
+      signedGeo.netFlagsSources === 'p0-tamper-hardening-feed',
+    signedGeo
+  );
+  const trustedMerged = mergeLocationWithEdge(baselineLocation, signedGeo);
+  wiringCheck(
+    'edge-geo: only authenticated geo may set isLocationVerified on a merge',
+    trustedMerged.isLocationVerified === true &&
+      trustedMerged.countryCode === 'NL' &&
+      trustedMerged.isIpVerified === false,
+    trustedMerged
+  );
+  const signedTor = readEdgeGeoHeaders(
+    { 'x-intel-edge-geo': encodeEdgeGeo(TOR_PAYLOAD, signEdgeGeo(TOR_PAYLOAD)) },
+    verifyEdgeGeo
+  );
+  wiringCheck(
+    'edge-geo: valid MAC preserves the Tor sentinel without inventing a country',
+    signedTor.trusted === true &&
+      signedTor.source === 'cloudflare' &&
+      signedTor.isTorNetwork === true &&
+      signedTor.country === '' &&
+      signedTor.countryCode === '' &&
+      signedTor.latitude === 52.3676 &&
+      signedTor.asn === 'AS15169',
+    signedTor
+  );
+
+  /* 4 — geo trust is never a scoring input: the same evidence, with a hint edge
+   *     injected on one side and an authenticated edge on the other, must produce
+   *     byte-identical score, tier, verdict and graded-risk results. */
+  const trustedEdge = signedGeo;
+  wiringCheck(
+    'edge-geo: the two contexts genuinely differ in trust (hint vs authenticated)',
+    unsignedEdge.trusted === false &&
+      trustedEdge.trusted === true &&
+      unsignedEdge.source === 'hint' &&
+      trustedEdge.source === 'cloudflare'
+  );
+
+  function withEdgeGeo<T extends object>(input: T, edge: EdgeGeoHeaders): T {
+    return { ...input, edgeGeo: edge };
+  }
+
+  const identityEvidence = {
+    match_tier: 'exact_hardware' as const,
+    match_score: 92,
+    structural_anchor_ratio: 0.8,
+    distinct_storage_seeds_count: 1,
+    browser_family_consensus: true,
+    os_family_consensus: true,
+  };
+  const botEvidence = {
+    clientProbe: { verdict: 'human', reasons: [] },
+    stealth: { detected: false, ids: [], hard: [], confirmed: [] },
+  };
+  const riskEvidence = {
+    automation: { tierA: true },
+    network: { vpnOrRelay: true },
+  };
+
+  const hintScore = scoreConfidence(withEdgeGeo(identityEvidence, unsignedEdge));
+  const trustedScore = scoreConfidence(withEdgeGeo(identityEvidence, trustedEdge));
+  const hintTier = evidenceScoreToTier(hintScore);
+  const trustedTier = evidenceScoreToTier(trustedScore);
+  const hintVerdict = composeBotVerdict(withEdgeGeo(botEvidence, unsignedEdge));
+  const trustedVerdict = composeBotVerdict(withEdgeGeo(botEvidence, trustedEdge));
+  const hintRisk = buildGradedRiskLedger(withEdgeGeo(riskEvidence, unsignedEdge));
+  const trustedRisk = buildGradedRiskLedger(withEdgeGeo(riskEvidence, trustedEdge));
+
+  wiringCheck(
+    'edge-geo: hint vs trusted geo yields no identity score/tier delta',
+    isDeepStrictEqual(hintScore, trustedScore) && hintTier === trustedTier,
+    { hintScore, trustedScore, hintTier, trustedTier }
+  );
+  wiringCheck(
+    'edge-geo: hint vs trusted geo yields no bot verdict delta',
+    isDeepStrictEqual(hintVerdict, trustedVerdict),
+    { hintVerdict, trustedVerdict }
+  );
+  wiringCheck(
+    'edge-geo: hint vs trusted geo yields no graded risk score/tier delta',
+    isDeepStrictEqual(hintRisk, trustedRisk),
+    { hintRisk, trustedRisk }
   );
 }
 

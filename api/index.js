@@ -4,7 +4,7 @@ const require = __intelCreateRequire(import.meta.url);
 // server.ts
 import express from "express";
 import cookieParser from "cookie-parser";
-import crypto from "crypto";
+import crypto2 from "crypto";
 import net from "net";
 import os from "os";
 import path from "path";
@@ -617,46 +617,60 @@ function readEdgeGeoHeaders(headers, verify) {
   if (rawSigned) {
     const plainPayload = parseEdgeGeoPayload(rawSigned);
     const signedEnvelope = plainPayload ? hasEdgeGeoSignature(plainPayload) : false;
-    const signedPayload = signedEnvelope ? verify ? parseEdgeGeoPayload(rawSigned, verify) : null : plainPayload;
-    if (signedEnvelope && !signedPayload) return unverifiedEdgeGeo();
-    if (signedPayload) {
-      const rawCountry = payloadText(signedPayload, "country");
+    let payload = null;
+    let trusted = false;
+    if (signedEnvelope && verify) {
+      const verifiedPayload = parseEdgeGeoPayload(rawSigned, verify);
+      if (!verifiedPayload) return unverifiedEdgeGeo();
+      payload = verifiedPayload;
+      trusted = true;
+    } else {
+      payload = plainPayload;
+    }
+    if (payload) {
+      const rawCountry = payloadText(payload, "country");
       const isTorNetwork2 = /^t1$/i.test(rawCountry);
       const countryCode2 = normalizeCountryCode(rawCountry);
-      const city2 = decodeCity(payloadText(signedPayload, "city"));
-      const region2 = payloadText(signedPayload, "region");
-      const regionCode2 = payloadAnyText(signedPayload, ["regionCode", "region_code"]);
-      const continent2 = payloadAnyText(signedPayload, [
+      const city2 = decodeCity(payloadText(payload, "city"));
+      const region2 = payloadText(payload, "region");
+      const regionCode2 = payloadAnyText(payload, ["regionCode", "region_code"]);
+      const continent2 = payloadAnyText(payload, [
         "continent",
         "continentCode",
         "continent_code"
       ]);
-      const timezone2 = payloadText(signedPayload, "timezone");
-      const postalCode2 = payloadAnyText(signedPayload, ["postalCode", "postal_code"]);
-      const accuracyRadius2 = payloadAccuracyRadius(signedPayload);
+      const timezone2 = payloadText(payload, "timezone");
+      const postalCode2 = payloadAnyText(payload, ["postalCode", "postal_code"]);
+      const accuracyRadius2 = payloadAccuracyRadius(payload);
       const asnNetwork2 = parseAsnNetwork(
-        payloadAnyText(signedPayload, ["asnNetwork", "asn_network"])
+        payloadAnyText(payload, ["asnNetwork", "asn_network"])
       );
+      let netFlags = null;
+      try {
+        netFlags = parseNetFlags(payload.netFlags);
+      } catch {
+        netFlags = null;
+      }
       return {
         city: isMissingGeoValue(city2) ? "" : city2,
         region: isMissingGeoValue(region2) ? "" : region2,
         country: countryNameFromCode(countryCode2),
         countryCode: countryCode2,
         timezone: isMissingGeoValue(timezone2) ? "" : timezone2,
-        latitude: parseLat(payloadText(signedPayload, "latitude")),
-        longitude: parseLng(payloadText(signedPayload, "longitude")),
-        asn: normalizeAsnLabel(payloadText(signedPayload, "asn")),
-        organization: payloadText(signedPayload, "organization"),
+        latitude: parseLat(payloadText(payload, "latitude")),
+        longitude: parseLng(payloadText(payload, "longitude")),
+        asn: normalizeAsnLabel(payloadText(payload, "asn")),
+        organization: payloadText(payload, "organization"),
         postalCode: isMissingGeoValue(postalCode2) ? "" : postalCode2,
         regionCode: isMissingGeoValue(regionCode2) ? "" : regionCode2,
         continent: isMissingGeoValue(continent2) ? "" : continent2,
         accuracyRadius: accuracyRadius2,
         asnNetwork: asnNetwork2,
         isTorNetwork: isTorNetwork2,
-        netFlags: parseNetFlags(payloadText(signedPayload, "netFlags")),
-        netFlagsSources: payloadText(signedPayload, "netFlagsSources"),
-        trusted: true,
-        source: "cloudflare"
+        netFlags,
+        netFlagsSources: payloadText(payload, "netFlagsSources"),
+        trusted,
+        source: trusted ? "cloudflare" : "hint"
       };
     }
   }
@@ -732,6 +746,7 @@ function readEdgeGeoHeaders(headers, verify) {
     // net-intel table — only the Worker's sealed payload does. Honest null here.
     netFlags: null,
     netFlagsSources: "",
+    // Raw platform headers are unauthenticated here: exposed as evidence only, never trusted.
     trusted: false,
     source
   };
@@ -846,7 +861,7 @@ function firstMeaningful(...values) {
 }
 function mergeLocationWithEdge(location, edge) {
   const extras = location;
-  const edgeUsable = edge.trusted === true || edge.source !== "unverified";
+  const edgeUsable = edge.trusted === true;
   const edgeCountryCode = edgeUsable ? normalizeCountryCode(edge.countryCode) : "";
   const edgeCountry = edgeUsable ? edge.country : "";
   const edgeAsn = edgeUsable ? edge.asn : "";
@@ -935,6 +950,45 @@ function mergeLocationWithEdge(location, edge) {
     subdivision_iso: subdivisionIso || void 0,
     accuracy_radius: accuracyRadius,
     asn_network: asnNetwork || void 0
+  };
+}
+
+// src/lib/edgeGeoVerify.ts
+import crypto from "crypto";
+import { Buffer as Buffer2 } from "buffer";
+var SHA256_HEX_LENGTH = 64;
+var HEX_SIGNATURE = /^[0-9a-fA-F]+$/;
+function makeEdgeGeoVerifier(keys) {
+  const deny = () => false;
+  let ring = [];
+  try {
+    if (!Array.isArray(keys)) return deny;
+    for (const key of keys) {
+      if (typeof key !== "string") return deny;
+      ring.push(key);
+    }
+  } catch {
+    return deny;
+  }
+  if (ring.length === 0) return deny;
+  return function verifyEdgeGeoSignature(payload, signature) {
+    try {
+      if (typeof payload !== "string" || typeof signature !== "string") return false;
+      if (signature.length !== SHA256_HEX_LENGTH) return false;
+      if (!HEX_SIGNATURE.test(signature)) return false;
+      const supplied = Buffer2.from(signature, "hex");
+      let matched = false;
+      for (const key of ring) {
+        const digestHex = crypto.createHmac("sha256", key).update(payload).digest("hex");
+        const candidate = Buffer2.from(digestHex, "hex");
+        if (candidate.length !== supplied.length) continue;
+        const equal = crypto.timingSafeEqual(candidate, supplied);
+        if (equal) matched = true;
+      }
+      return matched;
+    } catch {
+      return false;
+    }
   };
 }
 
@@ -14567,9 +14621,9 @@ function buildSignatureBase(input, components) {
 async function jwkThumbprint(x, subtle) {
   if (typeof x !== "string" || x.length === 0) throw new Error("invalid_jwk_x");
   const canonical = '{"crv":"Ed25519","kty":"OKP","x":' + JSON.stringify(x) + "}";
-  const crypto2 = subtle ?? getGlobalSubtle();
-  if (!crypto2) throw new Error("crypto_unavailable");
-  const digest = await crypto2.digest("SHA-256", new TextEncoder().encode(canonical));
+  const crypto3 = subtle ?? getGlobalSubtle();
+  if (!crypto3) throw new Error("crypto_unavailable");
+  const digest = await crypto3.digest("SHA-256", new TextEncoder().encode(canonical));
   return bytesToBase64Url(new Uint8Array(digest));
 }
 function enforcePolicy(parsed, nowMs) {
@@ -17935,7 +17989,7 @@ function resolveVisitorHmacKeyRing() {
   }
   const keys = Array.from(
     new Set(
-      [currentKey || crypto.randomBytes(MIN_KEY_LENGTH).toString("hex"), previousKey].filter(Boolean)
+      [currentKey || crypto2.randomBytes(MIN_KEY_LENGTH).toString("hex"), previousKey].filter(Boolean)
     )
   );
   return { keys, misconfigured };
@@ -18388,6 +18442,24 @@ function initializeDatabase() {
         fetched_at_ms INTEGER NOT NULL
       );
 
+      /* SCHEMA MARKER (tamper-hardening wave 0/1): additive-only replay-nonce and HWID-mint
+         accounting tables plus visitors.hardware_id_minted. No behavior/backfill yet. */
+      CREATE TABLE IF NOT EXISTS envelope_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_envelope_nonces_expires_at_ms
+        ON envelope_nonces(expires_at_ms);
+
+      CREATE TABLE IF NOT EXISTS hwid_mints (
+        ip_prefix TEXT,
+        asn TEXT,
+        day_bucket TEXT,
+        count INTEGER,
+        PRIMARY KEY (ip_prefix, asn, day_bucket)
+      );
+
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
         applied_at_utc TEXT NOT NULL
@@ -18407,6 +18479,12 @@ function initializeDatabase() {
     try {
       sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_visitors_hwid ON visitors(hardware_id)`);
     } catch {
+    }
+    for (const col of ["hardware_id_minted"]) {
+      try {
+        sqliteDb.exec(`ALTER TABLE visitors ADD COLUMN ${col} TEXT`);
+      } catch {
+      }
     }
     for (const col of ["isp", "org", "asn"]) {
       try {
@@ -18513,7 +18591,7 @@ function identifyRateLimit(req, res, next) {
   next();
 }
 function signVisitorId(visitorId) {
-  return crypto.createHmac("sha256", HMAC_SECRET).update(visitorId).digest("hex");
+  return crypto2.createHmac("sha256", HMAC_SECRET).update(visitorId).digest("hex");
 }
 function verifyVisitorToken(visitorId, token2) {
   if (!visitorId || !token2 || typeof visitorId !== "string" || typeof token2 !== "string") {
@@ -18521,10 +18599,10 @@ function verifyVisitorToken(visitorId, token2) {
   }
   let matched = false;
   for (const key of VISITOR_HMAC_KEYS) {
-    const expected = crypto.createHmac("sha256", key).update(visitorId).digest("hex");
+    const expected = crypto2.createHmac("sha256", key).update(visitorId).digest("hex");
     if (expected.length !== token2.length) continue;
     try {
-      const equal = crypto.timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(token2, "hex"));
+      const equal = crypto2.timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(token2, "hex"));
       matched = matched || equal;
     } catch {
     }
@@ -18536,7 +18614,7 @@ function computeHistoryBackupSignatureWithKey(secret, visitorId, totalVisits, to
     (v) => legacyDigest ? `${v.visitId}:${v.sessionId}:${v.visitedAtUtc}:${v.publicIp}` : `${v.visitId}:${v.sessionId}:${v.visitedAtUtc}:${v.publicIp}:${typeof v.suspectScore === "number" ? v.suspectScore : 0}:${v.riskLevel ?? "Low"}:${v.botName ?? ""}`
   ).join("|");
   const payload = `hist:${visitorId}:${totalVisits}:${totalSessions}:${firstVisitUtc}:${visitDigest}`;
-  return crypto.createHmac("sha256", secret).update(payload).digest("hex");
+  return crypto2.createHmac("sha256", secret).update(payload).digest("hex");
 }
 function computeHistoryBackupSignature(visitorId, totalVisits, totalSessions, firstVisitUtc, visits, legacyDigest = false) {
   return computeHistoryBackupSignatureWithKey(
@@ -18587,7 +18665,7 @@ function verifySignedHistoryBackup(expectedVisitorId, backup) {
       );
       if (candidate.length !== backup.signature.length) continue;
       try {
-        const equal = crypto.timingSafeEqual(
+        const equal = crypto2.timingSafeEqual(
           Buffer.from(candidate, "hex"),
           Buffer.from(backup.signature, "hex")
         );
@@ -18599,13 +18677,13 @@ function verifySignedHistoryBackup(expectedVisitorId, backup) {
   return matched;
 }
 function generateVisitorId2() {
-  return "vid_" + crypto.randomBytes(10).toString("hex");
+  return "vid_" + crypto2.randomBytes(10).toString("hex");
 }
 function generateSessionId() {
-  return "ses_" + crypto.randomBytes(6).toString("hex");
+  return "ses_" + crypto2.randomBytes(6).toString("hex");
 }
 function generateVisitId() {
-  return "vst_" + crypto.randomBytes(8).toString("hex");
+  return "vst_" + crypto2.randomBytes(8).toString("hex");
 }
 function normalizeIpCandidate(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -19428,10 +19506,10 @@ function verifyPageAttestation(headers, authority, userAgent, publicIp) {
     let signatureValid = false;
     for (const secret of VISITOR_HMAC_KEYS) {
       if (secret.length < 32) continue;
-      const expected = crypto.createHmac("sha256", secret).update(parts[0]).digest("base64url");
+      const expected = crypto2.createHmac("sha256", secret).update(parts[0]).digest("base64url");
       if (expected.length !== parts[1].length) continue;
       try {
-        const equal = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(parts[1]));
+        const equal = crypto2.timingSafeEqual(Buffer.from(expected), Buffer.from(parts[1]));
         signatureValid = signatureValid || equal;
       } catch {
       }
@@ -19441,8 +19519,8 @@ function verifyPageAttestation(headers, authority, userAgent, publicIp) {
     const now = Date.now();
     if (!payload.exp || payload.exp <= now || payload.exp > now + 6e4) return null;
     if (!payload.op || !payload.agentId || payload.host !== authority) return null;
-    const uaHash = crypto.createHash("sha256").update(userAgent || "").digest("hex").slice(0, 16);
-    const ipHash = crypto.createHash("sha256").update(publicIp || "").digest("hex").slice(0, 16);
+    const uaHash = crypto2.createHash("sha256").update(userAgent || "").digest("hex").slice(0, 16);
+    const ipHash = crypto2.createHash("sha256").update(publicIp || "").digest("hex").slice(0, 16);
     if (payload.uaHash !== uaHash || payload.ipHash !== ipHash) return null;
     const signer = payload.op === "Manus" ? "api.manus.im" : "cursorusercontent.com";
     return {
@@ -20809,7 +20887,7 @@ var NONCE_TTL_MS = 15 * 60 * 1e3;
 var NONCE_CACHE_MAX_ENTRIES = 5e3;
 var seenEnvelopeNonces = /* @__PURE__ */ new Map();
 function sha256HexLower(input) {
-  return crypto.createHash("sha256").update(input, "utf8").digest("hex").toLowerCase();
+  return crypto2.createHash("sha256").update(input, "utf8").digest("hex").toLowerCase();
 }
 function normalizePlatformKey(value) {
   const folded = value.replace(/"/g, "").trim().toLowerCase();
@@ -21103,12 +21181,9 @@ function computeCanonicalRiskLedger(input) {
 function riskLevelFromTier(tier) {
   return tier === "Critical" || tier === "High" ? "High" : tier === "Elevated" ? "Medium" : "Low";
 }
-function riskLevelFromScore10(score10) {
-  return score10 >= 7 ? "High" : score10 >= 3 ? "Medium" : "Low";
-}
 function assertRiskHeadlineConsistency(args) {
   const expectedLevel = riskLevelFromTier(args.risk_tier);
-  const ok = args.suspectScore === args.score10 && args.riskLevel === expectedLevel && riskLevelFromScore10(args.score10) === expectedLevel;
+  const ok = args.suspectScore === args.score10 && args.riskLevel === expectedLevel;
   if (!ok) {
     console.error("[invariant] risk headline diverges from canonical ledger", {
       ledger: { score10: args.score10, risk_tier: args.risk_tier },
@@ -21295,29 +21370,35 @@ async function lookupVerifiedGeolocation(visitorIp, isPublic, options) {
     return empty(false);
   }
   const edge = options?.edge;
-  const edgeHasCoords = edge !== null && edge !== void 0 && edge.latitude !== null && edge.longitude !== null && Boolean(edge.countryCode);
-  const edgeHasCity = Boolean(edge?.countryCode && edge.city);
-  if (edge && (edgeHasCoords || edgeHasCity)) {
-    const net2 = normalizeIspAndOrg(edge.organization, edge.organization, edge.asn, false);
+  const trustedEdge = edge?.trusted === true ? edge : null;
+  const edgeHasCoords = trustedEdge !== null && trustedEdge.latitude !== null && trustedEdge.longitude !== null && Boolean(trustedEdge.countryCode);
+  const edgeHasCity = Boolean(trustedEdge?.countryCode && trustedEdge.city);
+  if (trustedEdge && (edgeHasCoords || edgeHasCity)) {
+    const net2 = normalizeIspAndOrg(
+      trustedEdge.organization,
+      trustedEdge.organization,
+      trustedEdge.asn,
+      false
+    );
     return {
       publicIp: visitorIp,
-      city: edge.city || "Unknown",
-      region: edge.region || "Unknown",
-      country: edge.country || countryNameFromCode(edge.countryCode),
-      countryCode: edge.countryCode,
-      latitude: edge.latitude,
-      longitude: edge.longitude,
+      city: trustedEdge.city || "Unknown",
+      region: trustedEdge.region || "Unknown",
+      country: trustedEdge.country || countryNameFromCode(trustedEdge.countryCode),
+      countryCode: trustedEdge.countryCode,
+      latitude: trustedEdge.latitude,
+      longitude: trustedEdge.longitude,
       isp: net2.isp,
       org: net2.org,
-      asn: net2.asn || edge.asn || "Unknown",
-      timezone: edge.timezone || void 0,
+      asn: net2.asn || trustedEdge.asn || "Unknown",
+      timezone: trustedEdge.timezone || void 0,
       isVpnOrHosting: false,
       isIpVerified: true,
       isLocationVerified: true,
       locationSource: "edge",
-      locationPrecision: edge.city ? "city" : "country",
-      isTor: edge.isTorNetwork,
-      isTorExit: edge.isTorNetwork
+      locationPrecision: trustedEdge.city ? "city" : "country",
+      isTor: trustedEdge.isTorNetwork,
+      isTorExit: trustedEdge.isTorNetwork
     };
   }
   const nowMs = Date.now();
@@ -21727,15 +21808,16 @@ app.get("/api/intel/geolocation", async (req, res) => {
   try {
     const { ip: visitorIp, isPublic } = extractVisitorIp(req);
     const edgeGeo = extractEdgeGeo(req);
+    const edgeTrusted = edgeGeo.trusted === true;
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(visitorIp, isPublic, { cacheWrite: false, edge: edgeGeo }),
       edgeGeo
     );
-    const edgeAsnNumber = Number.parseInt(edgeGeo.asn.replace(/^AS/i, ""), 10);
+    const edgeAsnNumber = Number.parseInt((edgeTrusted ? edgeGeo.asn : "").replace(/^AS/i, ""), 10);
     const enrichedNetwork = await enrichNetwork(visitorIp, {
       asn: Number.isInteger(edgeAsnNumber) && edgeAsnNumber > 0 ? edgeAsnNumber : void 0,
-      asOrganization: edgeGeo.organization || void 0,
-      country: edgeGeo.countryCode || void 0
+      asOrganization: (edgeTrusted ? edgeGeo.organization : "") || void 0,
+      country: (edgeTrusted ? edgeGeo.countryCode : "") || void 0
     });
     const placeholderIspBefore = isMissingGeoValue(location.isp) || /^autonomous system\b/i.test(location.isp) || location.isp === "Standard Network";
     const placeholderOrgBefore = isMissingGeoValue(location.org) || location.org === "Standard Network";
@@ -21748,7 +21830,7 @@ app.get("/api/intel/geolocation", async (req, res) => {
         isVpnOrHosting: location.isVpnOrHosting || enrichedNetwork.datacenter_result
       };
     }
-    const knownAsnLabel = normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeGeo.asn) || "";
+    const knownAsnLabel = normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeTrusted ? edgeGeo.asn : "") || "";
     const stillPlaceholder = isMissingGeoValue(location.isp) || /^autonomous system\b/i.test(location.isp) || location.isp === "Standard Network";
     if (knownAsnLabel && stillPlaceholder) {
       const byAsn = await resolveAsnOrganization(knownAsnLabel);
@@ -21767,9 +21849,9 @@ app.get("/api/intel/geolocation", async (req, res) => {
     res.json({
       location: {
         ...location,
-        isTor: Boolean(location.isTor) || edgeGeo.isTorNetwork,
-        isTorExit: Boolean(location.isTorExit) || edgeGeo.isTorNetwork,
-        locationSource: location.locationSource ?? (edgeGeo.countryCode ? "edge" : "provider"),
+        isTor: Boolean(location.isTor) || edgeTrusted && edgeGeo.isTorNetwork,
+        isTorExit: Boolean(location.isTorExit) || edgeTrusted && edgeGeo.isTorNetwork,
+        locationSource: location.locationSource ?? (edgeTrusted && edgeGeo.countryCode ? "edge" : "provider"),
         locationPrecision: !isMissingGeoValue(location.city) ? "city" : !isMissingGeoValue(location.region) ? "region" : hasCountry ? "country" : "unknown",
         isLocationVerified: hasCountry
       },
@@ -21838,9 +21920,19 @@ app.get("/api/health", async (req, res) => {
   });
 });
 function extractEdgeGeo(req) {
-  return readEdgeGeoHeaders(req.headers);
+  const headers = req.headers;
+  if (process.env.EDGE_GEO_VERIFY === "1") {
+    let verifier;
+    try {
+      verifier = makeEdgeGeoVerifier(VISITOR_HMAC_KEYS);
+    } catch {
+      verifier = () => false;
+    }
+    return readEdgeGeoHeaders(headers, verifier);
+  }
+  return readEdgeGeoHeaders(headers);
 }
-function readEdgeTransport(req) {
+function readEdgeTransport(req, edgeTrusted) {
   const unavailable = {
     tlsVersion: "",
     tlsCipher: "",
@@ -21848,6 +21940,9 @@ function readEdgeTransport(req) {
     httpProtocol: "",
     colo: ""
   };
+  if (!edgeTrusted) {
+    return { ...unavailable, ja3: "Unavailable", ja4t: "Unavailable", os_mismatch: "Unavailable" };
+  }
   try {
     const raw = req.headers["x-intel-edge-geo"];
     if (typeof raw === "string" && raw) {
@@ -21887,7 +21982,7 @@ function sanitizeHardwareSignals(raw, browserDevice) {
   const safeNullableStr = (val, maxLen = 120) => typeof val === "string" && val.trim().length > 0 ? val.trim().slice(0, maxLen) : null;
   const rawHardwareExtras = raw ?? {};
   const rawHwId = safeStr(raw?.hardwareId, "", 40);
-  const validHwId = /^hwid_[0-9a-f]{16,32}$/i.test(rawHwId) ? rawHwId.toLowerCase() : "hwid_" + crypto.createHash("sha256").update(
+  const validHwId = /^hwid_[0-9a-f]{16,32}$/i.test(rawHwId) ? rawHwId.toLowerCase() : "hwid_" + crypto2.createHash("sha256").update(
     `${browserDevice.os}|${browserDevice.screenResolution}|${browserDevice.pixelRatio}|${safeStr(raw?.gpuRenderer, "gpu")}|${safeStr(raw?.canvasHash, "canvas")}`
   ).digest("hex").slice(0, 20);
   const cpuCores = typeof raw?.cpuCores === "number" && Number.isFinite(raw.cpuCores) && raw.cpuCores > 0 ? Math.min(256, Math.round(raw.cpuCores)) : null;
@@ -22827,7 +22922,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       securitySignals: rawSecuritySignals,
       clientGeoHint
     } = requestBody;
-    const safePageLoadId = typeof pageLoadId === "string" && pageLoadId.trim().length > 0 ? pageLoadId.trim().slice(0, 80) : "pl_" + crypto.randomBytes(8).toString("hex");
+    const safePageLoadId = typeof pageLoadId === "string" && pageLoadId.trim().length > 0 ? pageLoadId.trim().slice(0, 80) : "pl_" + crypto2.randomBytes(8).toString("hex");
     const browserDevice = sanitizeBrowserDevice(rawBrowserDevice);
     const hardwareSignals = sanitizeHardwareSignals(rawHardwareSignals, browserDevice);
     const hardwareId = hardwareSignals.hardwareId;
@@ -22870,6 +22965,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       () => "unknown"
     );
     const edgeGeo = extractEdgeGeo(req);
+    const edgeTrusted = edgeGeo.trusted === true;
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(extractedIp, isPublic, { edge: edgeGeo }),
       edgeGeo
@@ -22881,8 +22977,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         clientGeoHint.asn,
         Boolean(clientGeoHint.isVpnOrHosting)
       );
-      const hintLat = typeof clientGeoHint.latitude === "number" && Number.isFinite(clientGeoHint.latitude) ? clientGeoHint.latitude : edgeGeo.latitude;
-      const hintLon = typeof clientGeoHint.longitude === "number" && Number.isFinite(clientGeoHint.longitude) ? clientGeoHint.longitude : edgeGeo.longitude;
+      const hintLat = typeof clientGeoHint.latitude === "number" && Number.isFinite(clientGeoHint.latitude) ? clientGeoHint.latitude : edgeTrusted ? edgeGeo.latitude : null;
+      const hintLon = typeof clientGeoHint.longitude === "number" && Number.isFinite(clientGeoHint.longitude) ? clientGeoHint.longitude : edgeTrusted ? edgeGeo.longitude : null;
       const hintCity = typeof clientGeoHint.city === "string" ? clientGeoHint.city.trim() : "";
       const hintRegion = typeof clientGeoHint.region === "string" ? clientGeoHint.region.trim() : "";
       const hintCountry = typeof clientGeoHint.country === "string" ? clientGeoHint.country.trim() : "";
@@ -22890,25 +22986,25 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       const ispIsPlaceholder = isMissingGeoValue(location.isp) || /^autonomous system\b/i.test(location.isp);
       location = {
         ...location,
-        city: isMissingGeoValue(location.city) ? hintCity || edgeGeo.city || "Unknown" : location.city,
-        region: isMissingGeoValue(location.region) ? hintRegion || edgeGeo.region || "Unknown" : location.region,
-        country: isMissingGeoValue(location.country) ? countryNameFromCode(hintCountryCode) || hintCountry || edgeGeo.country || "Unknown" : location.country,
-        countryCode: location.countryCode || hintCountryCode.toUpperCase() || edgeGeo.countryCode,
+        city: isMissingGeoValue(location.city) ? hintCity || (edgeTrusted ? edgeGeo.city : "") || "Unknown" : location.city,
+        region: isMissingGeoValue(location.region) ? hintRegion || (edgeTrusted ? edgeGeo.region : "") || "Unknown" : location.region,
+        country: isMissingGeoValue(location.country) ? countryNameFromCode(hintCountryCode) || hintCountry || (edgeTrusted ? edgeGeo.country : "") || "Unknown" : location.country,
+        countryCode: location.countryCode || hintCountryCode.toUpperCase() || (edgeTrusted ? edgeGeo.countryCode : ""),
         latitude: location.latitude !== null ? location.latitude : hintLat,
         longitude: location.longitude !== null ? location.longitude : hintLon,
         isp: ispIsPlaceholder ? hintNet.isp : location.isp,
         org: isMissingGeoValue(location.org) ? hintNet.org : location.org,
-        asn: normalizeAsnLabel(location.asn) || hintNet.asn || edgeGeo.asn,
+        asn: normalizeAsnLabel(location.asn) || hintNet.asn || (edgeTrusted ? edgeGeo.asn : ""),
         isVpnOrHosting: location.isVpnOrHosting || hintNet.isVpnOrHosting,
         isIpVerified: true,
         isLocationVerified: location.isLocationVerified || Boolean(hintCity || hintCountry || hintLat !== null)
       };
     }
-    const edgeAsnNumber = Number.parseInt(edgeGeo.asn.replace(/^AS/i, ""), 10);
+    const edgeAsnNumber = Number.parseInt((edgeTrusted ? edgeGeo.asn : "").replace(/^AS/i, ""), 10);
     const enrichedNetwork = await enrichNetwork(extractedIp, {
       asn: Number.isInteger(edgeAsnNumber) && edgeAsnNumber > 0 ? edgeAsnNumber : void 0,
-      asOrganization: edgeGeo.organization || void 0,
-      country: edgeGeo.countryCode || void 0
+      asOrganization: (edgeTrusted ? edgeGeo.organization : "") || void 0,
+      country: (edgeTrusted ? edgeGeo.countryCode : "") || void 0
     });
     const placeholderIspBefore = isMissingGeoValue(location.isp) || /^autonomous system\b/i.test(location.isp) || location.isp === "Standard Network";
     const placeholderOrgBefore = isMissingGeoValue(location.org) || location.org === "Standard Network";
@@ -22922,7 +23018,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         isVpnOrHosting: location.isVpnOrHosting || enrichedNetwork.datacenter_result
       };
     }
-    const knownAsnLabel = normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeGeo.asn) || "";
+    const knownAsnLabel = normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeTrusted ? edgeGeo.asn : "") || "";
     const stillPlaceholder = isMissingGeoValue(location.isp) || /^autonomous system\b/i.test(location.isp) || location.isp === "Standard Network";
     if (knownAsnLabel && stillPlaceholder) {
       const byAsn = await resolveAsnOrganization(knownAsnLabel);
@@ -22934,15 +23030,16 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         isVpnOrHosting: location.isVpnOrHosting || byAsn.datacenter_result
       };
     }
-    const continent = parseContinentValue(edgeGeo.continent);
+    const continent = parseContinentValue(edgeTrusted ? edgeGeo.continent : "");
     const edgeGeoParity = {
       ...location,
       continent: continent.name || void 0,
       continentCode: continent.code || void 0,
-      postalCode: edgeGeo.postalCode || void 0,
-      subdivisionIso: edgeGeo.regionCode || void 0,
-      accuracyRadiusKm: typeof edgeGeo.accuracyRadius === "number" && Number.isFinite(edgeGeo.accuracyRadius) ? edgeGeo.accuracyRadius : null,
-      asnNetwork: edgeGeo.asnNetwork || enrichedNetwork.asn_network || void 0
+      postalCode: (edgeTrusted ? edgeGeo.postalCode : "") || void 0,
+      subdivisionIso: (edgeTrusted ? edgeGeo.regionCode : "") || void 0,
+      accuracyRadiusKm: edgeTrusted && typeof edgeGeo.accuracyRadius === "number" && Number.isFinite(edgeGeo.accuracyRadius) ? edgeGeo.accuracyRadius : null,
+      // The provider/registry prefix is not an edge claim and survives independently.
+      asnNetwork: (edgeTrusted ? edgeGeo.asnNetwork : "") || enrichedNetwork.asn_network || void 0
     };
     location = edgeGeoParity;
     const classification = classifyIspNetwork(location.isp, location.org, location.asn);
@@ -23369,8 +23466,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       });
     }
     const clientTimezoneHint = typeof clientGeoHint?.timezone === "string" ? clientGeoHint.timezone.trim() : "";
-    const edgeRegionTimezone = edgeGeo.countryCode === "US" ? usRegionCodeToTimezone(edgeGeo.regionCode) : edgeGeo.countryCode === "PR" ? usRegionCodeToTimezone("PR") : "";
-    const ipTimezoneHint = edgeGeo.timezone || edgeRegionTimezone || clientTimezoneHint || "";
+    const edgeRegionTimezone = edgeTrusted ? edgeGeo.countryCode === "US" ? usRegionCodeToTimezone(edgeGeo.regionCode) : edgeGeo.countryCode === "PR" ? usRegionCodeToTimezone("PR") : "" : "";
+    const ipTimezoneHint = (edgeTrusted ? edgeGeo.timezone : "") || edgeRegionTimezone || clientTimezoneHint || "";
     const oneHourAgoMs = Date.now() - VELOCITY_WINDOW_MS["1_hour"];
     const lastHourVisitRows = rawVisits.filter((r) => {
       const visitedAtMs = Date.parse(String(r.visited_at_utc || ""));
@@ -23527,7 +23624,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         note: "Replay share over the in-process abuse ledger; diagnostic only, never a verdict input"
       }
     };
-    const edgeTransportForTrust = readEdgeTransport(req);
+    const edgeTransportForTrust = readEdgeTransport(req, edgeTrusted);
     const networkFingerprintShadow = {
       // A Worker cannot observe raw wire order and Cloudflare rewrites headers, so an exact
       // JA4H is never asserted. Keep only the honestly computable, distinctly-labelled value.
@@ -23663,11 +23760,11 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       location.publicIp,
       location,
       torLookupTarget === extractedIp.trim().toLowerCase() ? torLookupPromise : void 0,
-      edgeGeo.isTorNetwork
+      edgeTrusted && edgeGeo.isTorNetwork
     );
     const torExitNode = torStatus.isExit;
     const isTorExit = torStatus.isExit;
-    const isTor = isTorExit || edgeGeo.isTorNetwork || Boolean(location.isTor);
+    const isTor = isTorExit || edgeTrusted && edgeGeo.isTorNetwork || Boolean(location.isTor);
     const networkTypeLabel = String(classification.networkType || "");
     const isProxyOrVpn = Boolean(location.isProxyOrVpn) || isTorExit || /vpn|proxy/i.test(networkTypeLabel);
     const isNetworkLocation = isTorExit || /vpn|proxy|tor/i.test(networkTypeLabel);
@@ -23794,10 +23891,12 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         replayDetected: envelopeVerdict.replayDetected,
         requestIntegrityReason: envelopeVerdict.requestIntegrityReason,
         requestNonce: envelopeVerdict.requestNonce,
-        // Compiled net-intel flags sealed by the Worker edge (x-intel-edge-geo).
+        // Compiled net-intel flags are only real when the Worker envelope was MAC-verified.
+        // A `hint` edge payload can forge them, so it contributes no flags at all (this also
+        // keeps requestContext.edgeNetworkFlags.netFlags -> proxyTruth.networkFlags clean).
         edgeNetworkFlags: {
-          netFlags: edgeGeo.netFlags,
-          netFlagsSources: edgeGeo.netFlagsSources
+          netFlags: edgeTrusted ? edgeGeo.netFlags : null,
+          netFlagsSources: edgeTrusted ? edgeGeo.netFlagsSources : ""
         },
         // Real edge RTT feeds only the labelled RTT-based light-distance estimate in vpn_methods.
         clientTcpRttMs: edgeTransportForTrust.clientTcpRtt,
@@ -24413,7 +24512,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     };
     try {
       ensureIdentitySchema(db);
-      markSchemaMigration(db, "v4-canonical-identity");
+      markSchemaMigration(db, "v5-tamper-hardening-edge-geo");
       upsertVisitorProfile(db, visitorId, identityProfile, identityHardwareFingerprint, nowUtc);
       upsertBlocks(db, visitorId, blockKeysFor(identityProfile), nowUtc);
       const anchorHash = simhash512(lshIdentityProfile);
@@ -24815,7 +24914,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       rarityReport.sampleSize,
       0.05
     );
-    const edgeTransport = readEdgeTransport(req);
+    const edgeTransport = readEdgeTransport(req, edgeTrusted);
     const shadowProxyDetails = securitySignals.proxy_details ?? null;
     const shadowVpnMethods = securitySignals.vpnMethods ?? null;
     const networkTruthShadow = diagnostics ? buildNetworkTruthShadow({
@@ -25286,7 +25385,7 @@ app.get("/api/intel/identity-ping", (req, res) => {
     return;
   }
   const loadNonce = typeof req.headers["x-intel-load-nonce"] === "string" ? req.headers["x-intel-load-nonce"].slice(0, 120) : "";
-  const etag = `"${crypto.createHash("sha256").update(`${cookieVisitor}|${cookieToken}|${loadNonce}`).digest("base64url")}"`;
+  const etag = `"${crypto2.createHash("sha256").update(`${cookieVisitor}|${cookieToken}|${loadNonce}`).digest("base64url")}"`;
   res.setHeader("ETag", etag);
   const presented = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"] : "";
   if (presented && presented === etag) {

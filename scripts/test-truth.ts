@@ -10,6 +10,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,6 +20,13 @@ import * as spec from '../src/lib/specInvariants';
 import * as telemetry from '../src/lib/telemetryContract';
 import * as risk from '../src/lib/riskLedger';
 import * as honesty from '../src/lib/rarityHonesty';
+import {
+  mergeLocationWithEdge,
+  readEdgeGeoHeaders,
+  verifyEdgeGeoPayload,
+  type EdgeHeaderBag,
+} from '../src/lib/geoFallbacks';
+import type { LocationInfo } from '../src/types/visitor';
 import { collectSystemEntropySignals, hashSpeechVoiceList } from '../src/client/signals/systemEntropy';
 import { hashStrings } from '../src/client/signals/hash';
 
@@ -548,6 +556,264 @@ check('entropy.ua-ch.failsafe', 'UA-CH probe degrades fail-safe without the API 
   assert.equal(entropyUaRejecting.userAgentData.model, null);
   assert.ok(entropyUaRejecting.userAgentData.error?.includes('hostile UA-CH'));
 });
+
+/* -------------------------------------------------------------------------- */
+/* Additive — D2 tamper hardening: edge-geo trust gating                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * D2 contract (mirrored from the Worker's sealed `x-intel-edge-geo` envelope):
+ * only a MAC the caller's verifier accepts may establish an edge origin. An unsigned
+ * Worker payload, or a signed envelope read without a verifier, is a `hint`: decoded
+ * for evidence only, never trusted, merged, scored or used for a verdict. A present
+ * but rejected/malformed MAC blanks every field (`unverified`). The five frozen
+ * golden cases above are not touched by any check below.
+ */
+
+/** Provider-resolved location with no claims of its own (mirrors the D2 harness). */
+function unclaimedProviderLocation(): LocationInfo {
+  return {
+    publicIp: '',
+    city: '',
+    region: '',
+    country: '',
+    countryCode: '',
+    latitude: null,
+    longitude: null,
+    isp: '',
+    org: '',
+    asn: '',
+    isVpnOrHosting: false,
+    isIpVerified: false,
+    isLocationVerified: false,
+  };
+}
+
+/** Builds the URI-encoded `x-intel-edge-geo` header the Worker stamps. */
+function edgeGeoHeaderBag(payload: Record<string, unknown>): EdgeHeaderBag {
+  return { 'x-intel-edge-geo': encodeURIComponent(JSON.stringify(payload)) };
+}
+
+const HINT_GEO_PAYLOAD = {
+  v: 1,
+  country: 'RU',
+  city: 'Moscow',
+  region: 'Moscow',
+  latitude: '55.7558',
+  longitude: '37.6173',
+  asn: 'AS12345',
+};
+
+check('edgegeo.fixture.frozen', 'the golden corpus stays pinned to its five frozen contradictions', () => {
+  assert.equal(corpus.schema_version, 1);
+  assert.deepEqual(
+    corpus.cases.map((item) => item.id),
+    [
+      'tz-alias-calcutta-kolkata',
+      'gpu-masked-label-real-iris-xe',
+      'cdp-note-but-cdp-attached-false',
+      'risk-scales-3-of-10-vs-0-100',
+      'uncalibrated-confidence-percentage',
+    ]
+  );
+  // Spot-pin the expectations the five case checks above rely on.
+  assert.equal(e1.canonicalBrowser, 'Asia/Kolkata');
+  assert.equal(e2.gpuObservation, 'hardware_visible');
+  assert.equal(e3.inspectorState, 'yes-unattributed');
+  assert.equal(e4.for_ledger_30.tier, 'Elevated');
+  assert.equal(e5.confidence_tier, 'New Unobserved Profile');
+});
+
+check('edgegeo.hint.decode', 'an unsigned edge-geo payload is decoded as evidence but never trusted', () => {
+  const hint = readEdgeGeoHeaders(edgeGeoHeaderBag(HINT_GEO_PAYLOAD));
+  assert.equal(hint.source, 'hint');
+  assert.equal(hint.trusted, false);
+  assert.equal(hint.countryCode, 'RU');
+  assert.equal(hint.city, 'Moscow');
+  assert.equal(hint.latitude, 55.7558);
+  assert.equal(hint.longitude, 37.6173);
+});
+
+check('edgegeo.hint.no-verified-claim', 'source:"hint" never publishes isLocationVerified:true or isIpVerified:true', () => {
+  const hint = readEdgeGeoHeaders(edgeGeoHeaderBag(HINT_GEO_PAYLOAD));
+  assert.equal(hint.source, 'hint');
+  assert.equal(hint.trusted, false);
+  const merged = mergeLocationWithEdge(unclaimedProviderLocation(), hint);
+  assert.equal(merged.isLocationVerified, false);
+  assert.equal(merged.isIpVerified, false);
+
+  // A signed envelope read without a verifier is a hint too, not a verification anchor.
+  const signedNoVerifier = readEdgeGeoHeaders(
+    edgeGeoHeaderBag({ ...HINT_GEO_PAYLOAD, sig: 'a'.repeat(64) })
+  );
+  assert.equal(signedNoVerifier.source, 'hint');
+  assert.equal(signedNoVerifier.trusted, false);
+  const mergedSignedHint = mergeLocationWithEdge(unclaimedProviderLocation(), signedNoVerifier);
+  assert.equal(mergedSignedHint.isLocationVerified, false);
+  assert.equal(mergedSignedHint.isIpVerified, false);
+});
+
+check('edgegeo.hint.no-risk-or-confidence-feed', 'an unsigned hint is indistinguishable from no edge data downstream', () => {
+  const hostileHint = readEdgeGeoHeaders(
+    edgeGeoHeaderBag({ ...HINT_GEO_PAYLOAD, country: 'T1', netFlags: '31' })
+  );
+  assert.equal(hostileHint.source, 'hint');
+  assert.equal(hostileHint.isTorNetwork, true, 'the Tor claim is decoded as evidence only');
+  assert.equal(hostileHint.netFlags, 31);
+
+  const base = unclaimedProviderLocation();
+  const withHint = mergeLocationWithEdge(base, hostileHint);
+  const withNoEdge = mergeLocationWithEdge(base, readEdgeGeoHeaders({}));
+  // Hint netFlags / Tor / country / ASN never reach the location that feeds the
+  // risk ledger or identity confidence — not even partially.
+  assert.deepEqual(withHint, withNoEdge);
+  assert.equal(withHint.isTor, false);
+  assert.equal(withHint.isTorExit, false);
+  assert.equal(withHint.isVpnOrHosting, base.isVpnOrHosting);
+  assert.equal(withHint.isIpVerified, false);
+  assert.equal(withHint.isLocationVerified, false);
+});
+
+check('edgegeo.signed.reject-fails-closed', 'a forged or malformed signed header cannot fabricate country or coordinates', () => {
+  const reject = (): boolean => false;
+  const forged = { ...HINT_GEO_PAYLOAD, sig: '0'.repeat(64) };
+  const denied = readEdgeGeoHeaders(edgeGeoHeaderBag(forged), reject);
+  assert.equal(denied.source, 'unverified');
+  assert.equal(denied.trusted, false);
+  assert.equal(denied.country, '');
+  assert.equal(denied.countryCode, '');
+  assert.equal(denied.city, '');
+  assert.equal(denied.latitude, null);
+  assert.equal(denied.longitude, null);
+  assert.equal(denied.asn, '');
+  assert.equal(denied.netFlags, null);
+  assert.equal(denied.isTorNetwork, false);
+  const merged = mergeLocationWithEdge(unclaimedProviderLocation(), denied);
+  assert.equal(merged.isLocationVerified, false);
+  assert.equal(merged.isIpVerified, false);
+
+  // A throwing verifier and a malformed MAC both fail closed without escaping a throw.
+  for (const verify of [
+    (): boolean => {
+      throw new Error('hostile verifier');
+    },
+    reject,
+  ]) {
+    const read = readEdgeGeoHeaders(edgeGeoHeaderBag(forged), verify);
+    assert.equal(read.source, 'unverified');
+    assert.equal(read.countryCode, '');
+    assert.equal(read.latitude, null);
+  }
+  const malformedMac = edgeGeoHeaderBag({ ...HINT_GEO_PAYLOAD, sig: 'not-a-64-hex-digest' });
+  const readMalformed = readEdgeGeoHeaders(malformedMac, reject);
+  assert.equal(readMalformed.source, 'unverified');
+  assert.equal(readMalformed.countryCode, '');
+  assert.equal(readMalformed.latitude, null);
+});
+
+check('edgegeo.signed.malformed-envelope', 'malformed envelopes never yield a verified payload', () => {
+  const acceptAll = (): boolean => true;
+  const unsigned = encodeURIComponent(JSON.stringify(HINT_GEO_PAYLOAD));
+  for (const raw of ['', 'not-json', '%E0%A4%A', encodeURIComponent('[]'), encodeURIComponent('null'), unsigned]) {
+    const result = verifyEdgeGeoPayload(raw, acceptAll);
+    assert.equal(result.verified, false, `must not verify: ${raw}`);
+    assert.equal(result.payload, null);
+  }
+  const throwing = verifyEdgeGeoPayload(
+    encodeURIComponent(JSON.stringify({ ...HINT_GEO_PAYLOAD, sig: 'a'.repeat(64) })),
+    (): boolean => {
+      throw new Error('hostile verifier');
+    }
+  );
+  assert.equal(throwing.verified, false);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Additive — D2 HMAC verifier (explicit SKIP when the module is absent)         */
+/* -------------------------------------------------------------------------- */
+
+const EDGE_VERIFY_PATH = join(ROOT, 'src', 'lib', 'edgeGeoVerify.ts');
+
+interface EdgeGeoVerifyModule {
+  makeEdgeGeoVerifier(keys: string[]): (payload: string, signature: string) => boolean;
+  verifyEdgeGeoHmac(keys: string[], payload: string, signature: string): boolean;
+}
+
+let edgeGeoVerify: EdgeGeoVerifyModule | null = null;
+if (!existsSync(EDGE_VERIFY_PATH)) {
+  skip('edgegeo.hmac', 'src/lib/edgeGeoVerify HMAC assertions', 'module not present in this checkout; an unauthenticated header must never claim verification');
+} else {
+  try {
+    edgeGeoVerify = (await import(pathToFileURL(EDGE_VERIFY_PATH).href)) as EdgeGeoVerifyModule;
+  } catch (error) {
+    skip('edgegeo.hmac', 'src/lib/edgeGeoVerify HMAC assertions', `module present but import failed: ${describeError(error)}`);
+  }
+}
+
+if (edgeGeoVerify) {
+  const hmac = edgeGeoVerify;
+  const key = 'truth-suite-key-0123456789abcdef0123456789abcdef';
+  const signedPayload = {
+    v: 1,
+    country: 'US',
+    city: 'Reston',
+    latitude: '38.95',
+    longitude: '-77.35',
+    asn: 'AS13335',
+  };
+  const signedText = JSON.stringify(signedPayload);
+  const signature = createHmac('sha256', key).update(signedText).digest('hex');
+  const verify = hmac.makeEdgeGeoVerifier([key]);
+
+  const denies = (payload: string, sig: string): boolean => {
+    try {
+      return verify(payload, sig) === false;
+    } catch {
+      return false;
+    }
+  };
+
+  check('edgegeo.hmac.accept', 'a valid HMAC over the exact signed bytes is accepted', () => {
+    assert.equal(verify(signedText, signature), true);
+    assert.equal(hmac.verifyEdgeGeoHmac([key], signedText, signature), true);
+  });
+
+  check('edgegeo.hmac.reject-tamper', 'any change to the signed bytes invalidates country and coordinates', () => {
+    const tampered = JSON.stringify({ ...signedPayload, country: 'RU', latitude: '55.7558' });
+    assert.equal(denies(tampered, signature), true);
+    assert.equal(denies(`${signedText} `, signature), true, 'a trailing byte changes the signed text');
+  });
+
+  check('edgegeo.hmac.malformed-fails-closed', 'malformed signatures and bad key rings fail closed without throwing', () => {
+    for (const sig of ['', 'not-hex', signature.slice(0, 63), `${signature}0`, 'z'.repeat(64), '  ']) {
+      assert.equal(denies(signedText, sig), true, `signature must be rejected: ${sig}`);
+    }
+    assert.equal(denies(null as unknown as string, signature), true);
+    assert.equal(denies(signedText, null as unknown as string), true);
+    for (const keys of [[], ['', 42] as unknown as string[], 'not-an-array' as unknown as string[], null as unknown as string[]]) {
+      assert.equal(hmac.makeEdgeGeoVerifier(keys)(signedText, signature), false);
+    }
+  });
+
+  check('edgegeo.hmac.end-to-end', 'only the MAC-accepted envelope establishes a trusted edge location', () => {
+    const header = encodeURIComponent(JSON.stringify({ ...signedPayload, sig: signature }));
+    const accepted = verifyEdgeGeoPayload(header, verify);
+    assert.equal(accepted.verified, true);
+    assert.deepEqual(accepted.payload, signedPayload);
+
+    const trusted = readEdgeGeoHeaders(edgeGeoHeaderBag({ ...signedPayload, sig: signature }), verify);
+    assert.equal(trusted.source, 'cloudflare');
+    assert.equal(trusted.trusted, true);
+    assert.equal(trusted.countryCode, 'US');
+    assert.equal(trusted.latitude, 38.95);
+
+    const forged = edgeGeoHeaderBag({ ...signedPayload, country: 'RU', sig: signature });
+    const rejected = readEdgeGeoHeaders(forged, verify);
+    assert.equal(rejected.source, 'unverified');
+    assert.equal(rejected.countryCode, '');
+    assert.equal(rejected.latitude, null);
+  });
+}
 
 /* -------------------------------------------------------------------------- */
 /* Summary                                                                     */

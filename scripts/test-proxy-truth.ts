@@ -7,6 +7,8 @@
  *  - no evidence (or null/absent/malformed signals) => proxy:false, low confidence
  *  - residential is claimed only with an explicit residential signal
  *  - proxyDetailsParityIssue reports real divergence and stays total on bad input
+ *  - untrusted edge-geo hint / signature state never changes proxy/VPN/residential truth
+ *    outputs or confidence, and can never manufacture Tor or ASN claims
  *
  *   npx tsx scripts/test-proxy-truth.ts
  *
@@ -63,6 +65,44 @@ function hostileInput(): ProxyDetailsInput {
       throw new Error('hostile getter');
     },
   } as ProxyDetailsInput;
+}
+
+/**
+ * An edge-geo `hint` envelope plus a would-be signature, shaped exactly like the decoded
+ * `EdgeGeoHeaders` from src/lib/geoFallbacks.ts when `source === 'hint'` (an unsigned Worker
+ * payload, or a signed envelope read without a verifier). Every value here is untrusted
+ * evidence only: a forged Tor country, ASN label, netFlags bitmask or MAC digest must never
+ * influence the proxy/VPN/residential truth verdict.
+ *
+ * Note the field name is `netFlags` (the edge-header shape), NOT `networkFlags` (the trusted
+ * resolver input). A hint carrying these fields through the truth resolver must stay inert.
+ */
+const EDGE_GEO_HINT_STATE: Record<string, unknown> = Object.freeze({
+  source: 'hint',
+  trusted: false,
+  city: 'Frankfurt',
+  country: 'T1', // would-be Tor country from a forged payload
+  countryCode: 'T1',
+  region: 'Hesse',
+  regionCode: 'HE',
+  continent: 'EU',
+  timezone: 'Europe/Berlin',
+  latitude: 50.11,
+  longitude: 8.68,
+  asn: 'AS16509', // edge geo carries a string ASN label, not a numeric ASN input
+  asnNetwork: '16509.0.0.0/8',
+  organization: 'Amazon Technologies Inc.',
+  postalCode: '60311',
+  accuracyRadius: 10,
+  isTorNetwork: true,
+  netFlags: NET_FLAG_TOR | NET_FLAG_DATACENTER, // forged bits under the hint field name
+  netFlagsSources: 'hint',
+  sig: 'f'.repeat(64), // a present-but-unverified 64-hex MAC digest
+});
+
+/** Merge untrusted edge-geo hint/signature state onto a truth input without weakening it. */
+function withEdgeGeoHint(input: ProxyDetailsInput): ProxyDetailsInput {
+  return { ...input, ...EDGE_GEO_HINT_STATE } as unknown as ProxyDetailsInput;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -361,6 +401,95 @@ function run(): void {
     });
     assert.equal(verdict?.proxy, false);
     assert.equal(verdict?.network_flags, 0);
+  });
+
+  section('G. Edge-geo hint / signature state is inert to proxy truth');
+
+  check('G1', 'hint state does not alter the no-evidence verdict (full verdict parity)', () => {
+    const baseline = resolveProxyDetails({});
+    const withHint = resolveProxyDetails(withEdgeGeoHint({}));
+    assert.deepEqual(withHint, baseline);
+    assert.equal(withHint.proxy, false);
+    assert.equal(withHint.proxy_type, null);
+    assert.equal(withHint.confidence, 'low');
+    assert.equal(withHint.tor_exit, false);
+    assert.equal(withHint.blocklisted, false);
+    assert.equal(withHint.network_flags, 0);
+  });
+
+  check('G2', 'hint state does not alter a VPN-only verdict (no type/confidence upgrade)', () => {
+    const input: ProxyDetailsInput = { vpn: true };
+    const baseline = resolveProxyDetails(input);
+    const withHint = resolveProxyDetails(withEdgeGeoHint(input));
+    assert.deepEqual(withHint, baseline);
+    assert.equal(withHint.proxy, true);
+    assert.equal(withHint.proxy_type, null);
+    assert.equal(withHint.confidence, 'medium');
+    assert.ok(!/data_center|residential|tor/i.test(withHint.reason), withHint.reason);
+  });
+
+  check('G3', 'hint state does not alter a datacenter verdict', () => {
+    const input: ProxyDetailsInput = { datacenterResult: true };
+    const baseline = resolveProxyDetails(input);
+    const withHint = resolveProxyDetails(withEdgeGeoHint(input));
+    assert.deepEqual(withHint, baseline);
+    assert.equal(withHint.proxy, true);
+    assert.equal(withHint.proxy_type, 'data_center');
+    assert.equal(withHint.confidence, 'high');
+  });
+
+  check('G4', 'hint state does not alter a residential verdict', () => {
+    const input: ProxyDetailsInput = { knownProxyPrefix: true };
+    const baseline = resolveProxyDetails(input);
+    const withHint = resolveProxyDetails(withEdgeGeoHint(input));
+    assert.deepEqual(withHint, baseline);
+    assert.equal(withHint.proxy, true);
+    assert.equal(withHint.proxy_type, 'residential');
+    assert.equal(withHint.confidence, 'high');
+  });
+
+  check('G5', 'hint geo cannot manufacture a Tor exit claim', () => {
+    const verdict = resolveProxyDetails(withEdgeGeoHint({}));
+    assert.equal(verdict.tor_exit, false);
+    assert.equal(verdict.proxy, false);
+    assert.equal(verdict.proxy_type, null);
+    assert.equal(verdict.confidence, 'low');
+    assert.equal(verdict.network_flags, 0);
+    assert.ok(!/tor|CIDR table/i.test(verdict.reason), verdict.reason);
+  });
+
+  check('G6', 'hint geo cannot manufacture a data-center or residential ASN claim', () => {
+    const verdict = resolveProxyDetails(withEdgeGeoHint({}));
+    assert.equal(verdict.proxy, false);
+    assert.equal(verdict.proxy_type, null);
+    assert.equal(verdict.confidence, 'low');
+    assert.ok(!/ASN \d/.test(verdict.reason), verdict.reason);
+    assert.ok(!/datacenter|hosting|residential/i.test(verdict.reason), verdict.reason);
+  });
+
+  check('G7', 'signature state (valid hex / empty / junk) never flips a no-evidence verdict', () => {
+    const baseline = resolveProxyDetails({});
+    for (const sig of ['a'.repeat(64), '', 'not-a-signature', 'A'.repeat(64)]) {
+      const verdict = resolveProxyDetails({
+        ...withEdgeGeoHint({}),
+        sig,
+        trusted: true, // a forged trust flag must not be honoured by the truth resolver
+      } as unknown as ProxyDetailsInput);
+      assert.deepEqual(verdict, baseline, `sig=${sig}`);
+      assert.equal(verdict.proxy, false, `sig=${sig}`);
+      assert.equal(verdict.confidence, 'low', `sig=${sig}`);
+      assert.ok(!/verified|trusted|signature/i.test(verdict.reason), verdict.reason);
+    }
+  });
+
+  check('G8', 'hint netFlags never collides with trusted networkFlags evidence', () => {
+    for (const bit of [NET_FLAG_DATACENTER, NET_FLAG_TOR, NET_FLAG_VPN, NET_FLAG_BAD_IP]) {
+      const input: ProxyDetailsInput = { networkFlags: bit };
+      const baseline = resolveProxyDetails(input);
+      const withHint = resolveProxyDetails(withEdgeGeoHint(input));
+      assert.deepEqual(withHint, baseline, `bit=${bit}`);
+      assert.equal(withHint.network_flags, bit, `bit=${bit}`);
+    }
   });
 }
 

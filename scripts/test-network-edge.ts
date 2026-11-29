@@ -7,9 +7,17 @@
  * counting, non-reversibility, hostile input), the edge-derived TLS-lite vector
  * (labelling, additive normalization, no fabricated values), and the combined
  * network-layer hash (explicit 'unavailable', partial availability, determinism), and
- * the Worker's additive netFlags / netFlagsSources seal fields (structure check).
+ * the Worker's additive netFlags / netFlagsSources seal fields (structure check), and
+ * the D2 signed edge-geo envelope (trusted source, fail-closed blanks, hint fallthrough).
  */
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { makeEdgeGeoVerifier } from '../src/lib/edgeGeoVerify.ts';
+import {
+  countryNameFromCode,
+  readEdgeGeoHeaders,
+  type EdgeGeoHeaders,
+} from '../src/lib/geoFallbacks.ts';
 import {
   EDGE_TLS_LABEL,
   TLS_FIELDS,
@@ -407,13 +415,24 @@ section("worker seal — netFlags + netFlagsSources (additive)");
 
 const workerSource = readFileSync(new URL('./../worker/index.js', import.meta.url), 'utf8');
 
-const buildEdgeGeoStart = workerSource.indexOf('function buildEdgeGeoHeader(request)');
-const buildEdgeGeoEnd = workerSource.indexOf('\nfunction ', buildEdgeGeoStart + 1);
+// The Worker declares this as `async function buildEdgeGeoHeader(request, env)`, so match the
+// declaration structurally instead of depending on exact modifiers/parameters.
+const buildEdgeGeoMatch =
+  /(?:^|\n)\s*(?:async\s+)?function\s+buildEdgeGeoHeader\s*\(/.exec(workerSource);
+const buildEdgeGeoStart = buildEdgeGeoMatch ? buildEdgeGeoMatch.index : -1;
+// Search AFTER the whole matched declaration, otherwise the header itself is re-matched.
+const afterHeader = buildEdgeGeoMatch ? buildEdgeGeoMatch.index + buildEdgeGeoMatch[0].length : -1;
+const nextFunctionMatch =
+  afterHeader > 0 ? /(?:^|\n)\s*(?:async\s+)?function\s+/.exec(workerSource.slice(afterHeader)) : null;
+const buildEdgeGeoEnd = nextFunctionMatch ? afterHeader + nextFunctionMatch.index : -1;
 check(
   'buildEdgeGeoHeader exists and is locatable',
   buildEdgeGeoStart > 0 && buildEdgeGeoEnd > buildEdgeGeoStart
 );
-const sealFn = buildEdgeGeoStart > 0 ? workerSource.slice(buildEdgeGeoStart, buildEdgeGeoEnd) : '';
+const sealFn =
+  buildEdgeGeoStart > 0 && buildEdgeGeoEnd > buildEdgeGeoStart
+    ? workerSource.slice(buildEdgeGeoStart, buildEdgeGeoEnd)
+    : '';
 
 check(
   'payload carries netFlags and netFlagsSources alongside asn/organization',
@@ -455,6 +474,237 @@ check(
 check(
   'netFlagsSources is a plain string sourced from NET_INTEL_META provenance',
   /NET_FLAG_SOURCES[\s\S]*?NET_INTEL_META\.sources[\s\S]*?\.join\('\,'\)/.test(workerSource)
+);
+
+/* -------------------------------------------------------------------------- */
+/* D2 edge-geo envelope — read-only src/lib assertions                         */
+/* -------------------------------------------------------------------------- */
+section('D2 edge-geo — signature trust, fail-closed blanks, hint fallthrough');
+
+// The verifier is a src/lib factory; HMAC generation uses only a Node built-in, so the
+// assertions below never touch server.ts, scoring or verdict fields.
+const EDGE_GEO_SECRET = 'edge-geo-shadow-suite-secret-32-chars';
+const verifyEdgeGeo = makeEdgeGeoVerifier([EDGE_GEO_SECRET]);
+
+function signEdgeGeoEnvelope(payload: Record<string, unknown>): string {
+  return createHmac('sha256', EDGE_GEO_SECRET).update(JSON.stringify(payload)).digest('hex');
+}
+
+function encodeEdgeGeoEnvelope(payload: Record<string, unknown>, sig?: string): string {
+  // Signature last, exactly like the Worker: removing `sig` reproduces JSON.stringify(payload).
+  return encodeURIComponent(JSON.stringify(sig === undefined ? payload : { ...payload, sig }));
+}
+
+const GEO_PAYLOAD: Record<string, unknown> = {
+  v: 1,
+  country: 'NL',
+  city: 'Amsterdam',
+  latitude: '52.3676',
+  longitude: '4.9041',
+  asn: '15169',
+  organization: 'Google LLC',
+  netFlags: 8,
+  netFlagsSources: 'd2-shadow-feed',
+};
+
+const blankUnverified = {
+  city: '',
+  region: '',
+  country: '',
+  countryCode: '',
+  timezone: '',
+  latitude: null,
+  longitude: null,
+  asn: '',
+  organization: '',
+  postalCode: '',
+  regionCode: '',
+  continent: '',
+  accuracyRadius: null,
+  asnNetwork: '',
+  netFlags: null,
+  netFlagsSources: '',
+  isTorNetwork: false,
+  trusted: false,
+  source: 'unverified',
+} satisfies EdgeGeoHeaders;
+
+// 1. Correct HMAC over JSON.stringify(payload) -> full trust, every field preserved.
+const signedGeo = readEdgeGeoHeaders(
+  { 'x-intel-edge-geo': encodeEdgeGeoEnvelope(GEO_PAYLOAD, signEdgeGeoEnvelope(GEO_PAYLOAD)) },
+  verifyEdgeGeo
+);
+check(
+  'valid signed x-intel-edge-geo is trusted with cloudflare source',
+  signedGeo.trusted === true && signedGeo.source === 'cloudflare',
+  `trusted=${signedGeo.trusted}, source=${signedGeo.source}`
+);
+check(
+  'signed envelope preserves country, coordinates, ASN and sealed net-intel fields',
+  signedGeo.countryCode === 'NL' &&
+    signedGeo.country === countryNameFromCode('NL') &&
+    signedGeo.latitude === 52.3676 &&
+    signedGeo.longitude === 4.9041 &&
+    signedGeo.asn === 'AS15169' &&
+    signedGeo.organization === 'Google LLC' &&
+    signedGeo.netFlags === 8 &&
+    signedGeo.netFlagsSources === 'd2-shadow-feed',
+  JSON.stringify(signedGeo)
+);
+
+// Cloudflare's Tor sentinel lives in `country: 'T1'`; it must survive signature verification.
+const TOR_PAYLOAD: Record<string, unknown> = {
+  v: 1,
+  country: 'T1',
+  latitude: '52.3676',
+  longitude: '4.9041',
+  asn: '15169',
+  netFlags: 8,
+};
+const signedTor = readEdgeGeoHeaders(
+  { 'x-intel-edge-geo': encodeEdgeGeoEnvelope(TOR_PAYLOAD, signEdgeGeoEnvelope(TOR_PAYLOAD)) },
+  verifyEdgeGeo
+);
+check(
+  'signed Tor sentinel is preserved without inventing a country',
+  signedTor.trusted === true &&
+    signedTor.source === 'cloudflare' &&
+    signedTor.isTorNetwork === true &&
+    signedTor.country === '' &&
+    signedTor.countryCode === '' &&
+    signedTor.latitude === 52.3676 &&
+    signedTor.longitude === 4.9041 &&
+    signedTor.asn === 'AS15169',
+  JSON.stringify(signedTor)
+);
+
+// 2. A well-formed signature field with the wrong MAC fails closed: NO raw-header fallthrough.
+const forgedGeo = readEdgeGeoHeaders(
+  {
+    'x-intel-edge-geo': encodeEdgeGeoEnvelope(GEO_PAYLOAD, '0'.repeat(64)),
+    'x-vercel-ip-country': 'US',
+    'x-vercel-ip-latitude': '40.7128',
+  },
+  verifyEdgeGeo
+);
+const forgedRecord = forgedGeo as unknown as Record<string, unknown>;
+check(
+  'wrong signature yields the all-blank unverified result (no raw fallthrough)',
+  Object.keys(forgedGeo).length === Object.keys(blankUnverified).length &&
+    Object.entries(blankUnverified).every(([key, value]) => forgedRecord[key] === value),
+  JSON.stringify(forgedGeo)
+);
+
+// 3. Unsigned lookalikes are decoded as evidence only: fields present, never trusted.
+const unsignedGeo = readEdgeGeoHeaders({
+  'x-intel-edge-geo': encodeEdgeGeoEnvelope(GEO_PAYLOAD),
+});
+check(
+  'unsigned header parses fields but is an untrusted hint',
+  unsignedGeo.trusted === false &&
+    unsignedGeo.source === 'hint' &&
+    unsignedGeo.countryCode === 'NL' &&
+    unsignedGeo.latitude === 52.3676 &&
+    unsignedGeo.longitude === 4.9041 &&
+    unsignedGeo.asn === 'AS15169',
+  `source=${unsignedGeo.source}, country=${unsignedGeo.countryCode}`
+);
+
+const noVerifierGeo = readEdgeGeoHeaders({
+  'x-intel-edge-geo': encodeEdgeGeoEnvelope(GEO_PAYLOAD, signEdgeGeoEnvelope(GEO_PAYLOAD)),
+});
+check(
+  'signed envelope read without a verifier degrades to hint, never trusted',
+  noVerifierGeo.trusted === false &&
+    noVerifierGeo.source === 'hint' &&
+    noVerifierGeo.countryCode === 'NL' &&
+    noVerifierGeo.asn === 'AS15169',
+  `source=${noVerifierGeo.source}`
+);
+
+// 4. Malformed envelopes are ignored and raw Vercel / Cloudflare headers still apply.
+const malformedEnvelopes = ['{', '%E0%A4%A', '[]', 'null', '42', '"x"'];
+check(
+  'malformed envelopes fall through to raw platform headers without throwing',
+  malformedEnvelopes.every((raw) => {
+    const result = noThrow(() =>
+      readEdgeGeoHeaders({ 'x-intel-edge-geo': raw, 'x-vercel-ip-country': 'US' }, verifyEdgeGeo)
+    );
+    return (
+      result !== null && result.trusted === false && result.source === 'vercel' && result.countryCode === 'US'
+    );
+  }),
+  malformedEnvelopes.join(' | ')
+);
+
+const rawVercelGeo = readEdgeGeoHeaders(
+  {
+    'x-intel-edge-geo': '{not json',
+    'x-vercel-ip-country': 'US',
+    'x-vercel-ip-city': 'New%20York',
+    'x-vercel-ip-latitude': '40.7128',
+    'x-vercel-ip-longitude': '-74.0060',
+    'x-vercel-ip-asn': '15169',
+  },
+  verifyEdgeGeo
+);
+check(
+  'raw Vercel fields survive a malformed signed-looking header, untrusted',
+  rawVercelGeo.source === 'vercel' &&
+    rawVercelGeo.trusted === false &&
+    rawVercelGeo.countryCode === 'US' &&
+    rawVercelGeo.city === 'New York' &&
+    rawVercelGeo.latitude === 40.7128 &&
+    rawVercelGeo.longitude === -74.006 &&
+    rawVercelGeo.asn === 'AS15169',
+  JSON.stringify(rawVercelGeo)
+);
+
+const rawCloudflareGeo = readEdgeGeoHeaders(
+  {
+    'x-intel-edge-geo': '%',
+    'cf-ipcountry': 'GB',
+    'cf-ray': 'd2-shadow-ray',
+    'cf-iplatitude': '51.5074',
+    'cf-iplongitude': '-0.1278',
+    'cf-asn': '13335',
+  },
+  verifyEdgeGeo
+);
+check(
+  'raw Cloudflare fields survive a malformed signed-looking header, untrusted',
+  rawCloudflareGeo.source === 'cloudflare' &&
+    rawCloudflareGeo.trusted === false &&
+    rawCloudflareGeo.countryCode === 'GB' &&
+    rawCloudflareGeo.latitude === 51.5074 &&
+    rawCloudflareGeo.longitude === -0.1278 &&
+    rawCloudflareGeo.asn === 'AS13335',
+  JSON.stringify(rawCloudflareGeo)
+);
+
+// 5. Read-only contract: no scoring / verdict surface is introduced by the edge-geo reader.
+check(
+  'edge-geo result carries no score, verdict, tier, confidence or bot claim',
+  !/score|verdict|\btier\b|confidence|isBot/i.test(JSON.stringify(signedGeo)),
+  JSON.stringify(signedGeo)
+);
+
+/* -------------------------------------------------------------------------- */
+/* P2 — transport telemetry uses the same MAC trust as geo fields              */
+/* -------------------------------------------------------------------------- */
+
+const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+check(
+  'readEdgeTransport requires the edge-trust flag instead of parsing raw headers',
+  serverSource.includes('function readEdgeTransport(req: express.Request, edgeTrusted: boolean)') &&
+    /if \(!edgeTrusted\) \{[\s\S]{0,240}return \{ \.\.\.unavailable, ja3/.test(serverSource),
+  'readEdgeTransport(req, edgeTrusted) with an untrusted early return'
+);
+check(
+  'both readEdgeTransport call sites pass the MAC-derived edgeTrusted flag',
+  (serverSource.match(/readEdgeTransport\(req, edgeTrusted\)/g) || []).length === 2 &&
+    !serverSource.includes('readEdgeTransport(req)'),
+  `${(serverSource.match(/readEdgeTransport\(req, edgeTrusted\)/g) || []).length} gated call sites`
 );
 
 /* -------------------------------------------------------------------------- */

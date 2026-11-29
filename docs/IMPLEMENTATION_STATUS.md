@@ -15,6 +15,12 @@ in [Appendix A](#appendix-a-working-tree-at-time-of-writing). Nothing here was c
 or built by the author of this document. Where a helper is only imported (or only called by its
 own test), that is stated explicitly rather than implied to be live.
 
+> **Later wave (not part of the snapshot above):** the uncommitted `tamper-hardening`
+> branch adds D2 signed edge geo (`EDGE_GEO_VERIFY`, Worker-signed `x-intel-edge-geo`,
+> `src/lib/edgeGeoVerify.ts`, additive schema markers, and D2 test extensions). Those
+> changes are outside this document's commit range and were not committed or deployed by
+> its author; do not read the "Live" classifications below as covering them.
+
 ---
 
 ## 1. Locked constraints (do not relax without an explicit decision)
