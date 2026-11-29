@@ -505,11 +505,21 @@ export interface RadarAgentMeta {
   userAgentPatterns: readonly string[];
 }
 
-/** Radar-derived Web Bot Auth signers, sorted by agentId. */
-export const RADAR_WBA_SIGNERS: readonly RadarWbaSigner[] = ${JSON.stringify(signers, null, 2)};
+/**
+ * Radar-derived Web Bot Auth signers, sorted by agentId.
+ *
+ * Emitted as one JSON.parse'd string rather than thousands of object-literal tokens: V8
+ * evaluates this at module startup, and a multi-thousand-entry literal exceeds the Workers
+ * startup CPU budget (error 10021) once the catalogue grows into the hundreds.
+ */
+export const RADAR_WBA_SIGNERS: readonly RadarWbaSigner[] = JSON.parse(
+  ${JSON.stringify(JSON.stringify(signers))}
+) as RadarWbaSigner[];
 
-/** Source metadata for the same agents, sorted by id. */
-export const RADAR_AGENT_META: readonly RadarAgentMeta[] = ${JSON.stringify(meta, null, 2)};
+/** Source metadata for the same agents, sorted by id. Same startup-CPU rationale. */
+export const RADAR_AGENT_META: readonly RadarAgentMeta[] = JSON.parse(
+  ${JSON.stringify(JSON.stringify(meta))}
+) as RadarAgentMeta[];
 `;
 }
 
