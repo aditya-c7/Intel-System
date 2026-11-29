@@ -49,6 +49,15 @@ import {
   computeHardwareFingerprint,
   type CollectedSignals,
 } from '../src/client/signals/index.ts';
+import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { makeEdgeGeoVerifier, verifyEdgeGeoHmac } from '../src/lib/edgeGeoVerify';
+import {
+  mergeLocationWithEdge,
+  readEdgeGeoHeaders,
+  verifyEdgeGeoPayload,
+} from '../src/lib/geoFallbacks';
+import type { LocationInfo } from '../src/types/visitor';
 
 let passed = 0;
 const failures: string[] = [];
@@ -737,6 +746,295 @@ function digestSignals(overrides: {
     computeHardwareFingerprint(digestSignals({ pixelRatio: 2 })) !== baseline,
   );
 }
+
+/* -------------------------------------------------------------------------- */
+/* D2 — tamper-hardening: signed edge geo & envelope authenticity             */
+/* -------------------------------------------------------------------------- */
+
+section('D2: signed edge geo — key ring, constant-time comparison');
+
+const D2_RING_A = 'ring-alpha-0123456789abcdef0123456789abcdef';
+const D2_RING_B = 'ring-beta-0123456789abcdef0123456789abcdef';
+const D2_RING_C = 'ring-gamma-0123456789abcdef0123456789abcdef';
+const D2_OUTSIDER_KEY = 'outsider-0123456789abcdef0123456789abcdef';
+
+const D2_GEO_PAYLOAD = {
+  v: 1,
+  country: 'US',
+  city: 'Reston',
+  region: 'Virginia',
+  regionCode: 'VA',
+  latitude: '38.95',
+  longitude: '-77.35',
+  timezone: 'America/New_York',
+  asn: 'AS13335',
+  organization: 'Cloudflare, Inc.',
+  netFlags: '1',
+  netFlagsSources: 'd2-test-fixture',
+};
+
+/** Mirror the Worker: HMAC over the exact pre-MAC bytes, then append the MAC field. */
+function d2Seal(payload: Record<string, unknown>, key: string, field = 'sig') {
+  const signedText = JSON.stringify(payload);
+  const signature = createHmac('sha256', key).update(signedText).digest('hex');
+  return {
+    signedText,
+    signature,
+    header: encodeURIComponent(JSON.stringify({ ...payload, [field]: signature })),
+  };
+}
+
+function d2NoThrow<T>(fn: () => T): T | null {
+  try {
+    return fn();
+  } catch {
+    return null;
+  }
+}
+
+const d2SealA = d2Seal(D2_GEO_PAYLOAD, D2_RING_A);
+const d2VerifierRing = makeEdgeGeoVerifier([D2_RING_B, D2_RING_C, D2_RING_A]);
+
+check(
+  'D2: signed edge payload verifies with a key-ring member that is not first',
+  d2VerifierRing(d2SealA.signedText, d2SealA.signature) === true,
+  'ring size 3, matching key index 2',
+);
+check(
+  'D2: one-shot verifier accepts a ring member',
+  verifyEdgeGeoHmac([D2_RING_B, D2_RING_C, D2_RING_A], d2SealA.signedText, d2SealA.signature) ===
+    true,
+);
+check(
+  'D2: a signature from a non-member key is rejected',
+  d2VerifierRing(d2SealA.signedText, d2Seal(D2_GEO_PAYLOAD, D2_OUTSIDER_KEY).signature) === false,
+);
+check(
+  'D2: an empty key ring always denies',
+  makeEdgeGeoVerifier([])(d2SealA.signedText, d2SealA.signature) === false,
+);
+check(
+  'D2: a ring containing a non-string entry always denies',
+  makeEdgeGeoVerifier([D2_RING_A, 42 as unknown as string])(
+    d2SealA.signedText,
+    d2SealA.signature,
+  ) === false,
+);
+check(
+  'D2: the verifier snapshots the key ring (caller mutation cannot widen trust)',
+  (() => {
+    const keys = [D2_RING_A];
+    const verifier = makeEdgeGeoVerifier(keys);
+    keys.length = 0;
+    return verifier(d2SealA.signedText, d2SealA.signature) === true;
+  })(),
+);
+
+const d2VerifierSource = readFileSync(
+  new URL('../src/lib/edgeGeoVerify.ts', import.meta.url),
+  'utf8',
+);
+check(
+  'D2: signature comparison is constant-time (timingSafeEqual with a length precheck)',
+  d2VerifierSource.includes('crypto.timingSafeEqual(candidate, supplied)') &&
+    d2VerifierSource.includes('if (candidate.length !== supplied.length) continue;'),
+);
+check(
+  'D2: every ring key is evaluated (no early return on match)',
+  d2VerifierSource.includes('if (equal) matched = true;') &&
+    d2VerifierSource.includes('return matched;') &&
+    !d2VerifierSource.includes('if (equal) return true;'),
+);
+
+const d2WorkerSource = readFileSync(new URL('../worker/index.js', import.meta.url), 'utf8');
+check(
+  'D2: Worker signs the pre-MAC bytes then appends sig (round-trip is reproducible)',
+  d2WorkerSource.includes('const signedPayloadText = JSON.stringify(payload);') &&
+    d2WorkerSource.includes('payload.sig = await hmacSha256Hex(secret, signedPayloadText);'),
+);
+
+const d2AliasSeal = d2Seal(D2_GEO_PAYLOAD, D2_RING_B, 'hmac');
+check(
+  'D2: a reserved MAC alias verifies through the same ring',
+  (() => {
+    const result = verifyEdgeGeoPayload(d2AliasSeal.header, d2VerifierRing);
+    return result.verified === true && result.payload !== null;
+  })(),
+);
+
+section('D2: forged and malformed signatures fail closed');
+
+const d2Forged = d2Seal(D2_GEO_PAYLOAD, D2_OUTSIDER_KEY);
+const d2ForgedEdge = readEdgeGeoHeaders(
+  { 'x-intel-edge-geo': d2Forged.header },
+  d2VerifierRing,
+);
+check(
+  'D2: a forged signed envelope is rejected and every field is blanked',
+  d2ForgedEdge.trusted === false &&
+    d2ForgedEdge.source === 'unverified' &&
+    d2ForgedEdge.countryCode === '' &&
+    d2ForgedEdge.asn === '' &&
+    d2ForgedEdge.latitude === null &&
+    d2ForgedEdge.isTorNetwork === false,
+  `${d2ForgedEdge.source}/${d2ForgedEdge.countryCode}`,
+);
+
+const d2TamperedHeader = encodeURIComponent(
+  JSON.stringify({ ...D2_GEO_PAYLOAD, country: 'T1', sig: d2SealA.signature }),
+);
+check(
+  'D2: mutating a signed field invalidates the MAC',
+  verifyEdgeGeoPayload(d2TamperedHeader, d2VerifierRing).verified === false,
+);
+check(
+  'D2: a throwing verifier fails closed without escaping as a throw',
+  (() => {
+    const result = d2NoThrow(() =>
+      readEdgeGeoHeaders({ 'x-intel-edge-geo': d2Forged.header }, () => {
+        throw new Error('hostile verifier');
+      }),
+    );
+    return result !== null && result.trusted === false && result.source === 'unverified';
+  })(),
+);
+
+const d2MalformedHeader = encodeURIComponent(
+  JSON.stringify({ ...D2_GEO_PAYLOAD, sig: 'not-a-64-hex-digest' }),
+);
+const d2MalformedEdge = d2NoThrow(() =>
+  readEdgeGeoHeaders({ 'x-intel-edge-geo': d2MalformedHeader }, d2VerifierRing),
+);
+check(
+  'D2: a malformed signature fails closed without throwing',
+  d2MalformedEdge !== null &&
+    d2MalformedEdge.trusted === false &&
+    d2MalformedEdge.source === 'unverified',
+);
+check(
+  'D2: non-hex, wrong-length and non-string signatures are rejected without throwing',
+  d2NoThrow(() => d2VerifierRing(d2SealA.signedText, 'z'.repeat(64))) === false &&
+    d2NoThrow(() => d2VerifierRing(d2SealA.signedText, 'a'.repeat(62))) === false &&
+    d2NoThrow(() => d2VerifierRing(d2SealA.signedText, 42 as unknown as string)) === false &&
+    d2NoThrow(() => d2VerifierRing(42 as unknown as string, d2SealA.signature)) === false,
+);
+const d2Undecodable = d2NoThrow(() =>
+  readEdgeGeoHeaders({ 'x-intel-edge-geo': '%E0%A4%A' }, d2VerifierRing),
+);
+check(
+  'D2: an undecodable envelope header grants no trust and does not throw',
+  d2Undecodable !== null && d2Undecodable.trusted === false,
+);
+
+section('D2: unsigned / hint geo never grants identity corroboration');
+
+const d2Hint = readEdgeGeoHeaders({
+  'x-intel-edge-geo': encodeURIComponent(JSON.stringify(D2_GEO_PAYLOAD)),
+});
+check(
+  'D2: an unsigned Worker payload decodes as a hint but is never trusted',
+  d2Hint.trusted === false &&
+    d2Hint.source === 'hint' &&
+    d2Hint.countryCode === 'US' &&
+    d2Hint.asn.length > 0,
+  `${d2Hint.source}/${d2Hint.countryCode}/${d2Hint.asn}`,
+);
+const d2SignedNoVerifier = readEdgeGeoHeaders({ 'x-intel-edge-geo': d2SealA.header });
+check(
+  'D2: a signed envelope read without a verifier is only a hint, never trusted',
+  d2SignedNoVerifier.trusted === false && d2SignedNoVerifier.source === 'hint',
+);
+
+const d2NoProvider: LocationInfo = {
+  publicIp: '',
+  city: '',
+  region: '',
+  country: '',
+  countryCode: '',
+  latitude: null,
+  longitude: null,
+  isp: '',
+  org: '',
+  asn: '',
+  isVpnOrHosting: false,
+  isIpVerified: false,
+  isLocationVerified: false,
+};
+const d2FromHint = mergeLocationWithEdge(d2NoProvider, d2Hint);
+check(
+  'D2: a hint cannot fabricate country, ASN, coordinates or a verified location',
+  d2FromHint.countryCode === '' &&
+    d2FromHint.asn === '' &&
+    d2FromHint.latitude === null &&
+    d2FromHint.longitude === null &&
+    d2FromHint.isLocationVerified === false &&
+    d2FromHint.locationSource !== 'edge',
+  JSON.stringify({
+    countryCode: d2FromHint.countryCode,
+    asn: d2FromHint.asn,
+    isLocationVerified: d2FromHint.isLocationVerified,
+    locationSource: d2FromHint.locationSource,
+  }),
+);
+
+const d2TorHint = readEdgeGeoHeaders({
+  'x-intel-edge-geo': encodeURIComponent(JSON.stringify({ ...D2_GEO_PAYLOAD, country: 'T1' })),
+});
+const d2FromTorHint = mergeLocationWithEdge(d2NoProvider, d2TorHint);
+check(
+  'D2: an unsigned T1/Tor claim never becomes location evidence',
+  d2TorHint.trusted === false &&
+    d2FromTorHint.isTor === false &&
+    d2FromTorHint.isTorExit === false &&
+    d2FromTorHint.isLocationVerified === false,
+);
+
+const d2Trusted = readEdgeGeoHeaders(
+  { 'x-intel-edge-geo': d2SealA.header },
+  d2VerifierRing,
+);
+check(
+  'D2: only a MAC-accepted envelope yields trusted cloudflare edge geo',
+  d2Trusted.trusted === true && d2Trusted.source === 'cloudflare' && d2Trusted.countryCode === 'US',
+);
+const d2FromTrusted = mergeLocationWithEdge(d2NoProvider, d2Trusted);
+check(
+  'D2: trusted edge geo may establish location (the trust gate is real, not always-off)',
+  d2FromTrusted.isLocationVerified === true &&
+    d2FromTrusted.countryCode === 'US' &&
+    d2FromTrusted.locationSource === 'edge' &&
+    d2FromTrusted.latitude !== null,
+  JSON.stringify({ countryCode: d2FromTrusted.countryCode, latitude: d2FromTrusted.latitude }),
+);
+
+section('D2: keyed envelope authenticity stays false in this wave');
+
+const d2ServerSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+const d2AuthenticityValue = d2ServerSource.match(
+  /keyedEnvelopeAuthenticityAvailable\s*=\s*(false|true)/,
+)?.[1];
+check(
+  'D2: the keyed-envelope authenticity gate is still literally false',
+  d2AuthenticityValue === 'false',
+  String(d2AuthenticityValue),
+);
+check(
+  'D2: envelopeSignedAndClean is gated by that false authenticity flag',
+  /const envelopeSignedAndClean = Boolean\(\s*keyedEnvelopeAuthenticityAvailable &&/.test(
+    d2ServerSource,
+  ),
+);
+check(
+  'D2: unauthenticated client corroboration stays capped at 0.2',
+  /envelopeSignedAndClean\s*\?\s*claimedHumanCorroboration\s*:\s*Math\.min\(claimedHumanCorroboration, 0\.2\)/.test(
+    d2ServerSource,
+  ),
+);
+check(
+  'D2: the edge-geo HMAC does not turn on client-envelope keyed authenticity',
+  d2ServerSource.includes('makeEdgeGeoVerifier(VISITOR_HMAC_KEYS)') &&
+    /UNKEYED SHA-256[\s\S]*?grants NO origin authentication/.test(d2ServerSource),
+);
 
 /* -------------------------------------------------------------------------- */
 

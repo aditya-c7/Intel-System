@@ -43,6 +43,7 @@ import {
   type EdgeGeoHeaders,
   type EdgeHeaderBag,
 } from './src/lib/geoFallbacks';
+import { makeEdgeGeoVerifier } from './src/lib/edgeGeoVerify';
 import {
   canonicalTimezone,
   timezonesEquivalent,
@@ -1164,6 +1165,24 @@ function initializeDatabase(): DatabaseAdapter {
         fetched_at_ms INTEGER NOT NULL
       );
 
+      /* SCHEMA MARKER (tamper-hardening wave 0/1): additive-only replay-nonce and HWID-mint
+         accounting tables plus visitors.hardware_id_minted. No behavior/backfill yet. */
+      CREATE TABLE IF NOT EXISTS envelope_nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at_ms INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_envelope_nonces_expires_at_ms
+        ON envelope_nonces(expires_at_ms);
+
+      CREATE TABLE IF NOT EXISTS hwid_mints (
+        ip_prefix TEXT,
+        asn TEXT,
+        day_bucket TEXT,
+        count INTEGER,
+        PRIMARY KEY (ip_prefix, asn, day_bucket)
+      );
+
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
         applied_at_utc TEXT NOT NULL
@@ -1186,6 +1205,14 @@ function initializeDatabase(): DatabaseAdapter {
       sqliteDb.exec(`CREATE INDEX IF NOT EXISTS idx_visitors_hwid ON visitors(hardware_id)`);
     } catch {
       // Ignore index error
+    }
+    // Additive only (tamper-hardening wave 0/1): no default, no backfill, no behavior yet.
+    for (const col of ['hardware_id_minted']) {
+      try {
+        sqliteDb.exec(`ALTER TABLE visitors ADD COLUMN ${col} TEXT`);
+      } catch {
+        // Column already exists
+      }
     }
 
     for (const col of ['isp', 'org', 'asn']) {
@@ -5557,39 +5584,44 @@ async function lookupVerifiedGeolocation(
     return empty(false);
   }
 
-  // The Cloudflare edge already resolved this request from `request.cf`. When it carries a
-  // city or coordinates, that answer is authoritative and consistent, and it removes a
-  // 4-provider waterfall (and its latency) from the critical path. A country-only edge
-  // answer still probes the providers, because they may know the city.
+  // Only MAC-verified Worker evidence (`trusted === true`) may short-circuit the provider
+  // cascade and mint isIpVerified / isLocationVerified / locationSource:'edge'. An unsigned
+  // Worker payload or a signed envelope read without a verifier is a `hint` only: it is
+  // evidence, not proof, so it falls through to the real provider cascade here.
   const edge = options?.edge;
+  const trustedEdge = edge?.trusted === true ? edge : null;
   const edgeHasCoords =
-    edge !== null &&
-    edge !== undefined &&
-    edge.latitude !== null &&
-    edge.longitude !== null &&
-    Boolean(edge.countryCode);
-  const edgeHasCity = Boolean(edge?.countryCode && edge.city);
-  if (edge && (edgeHasCoords || edgeHasCity)) {
-    const net = normalizeIspAndOrg(edge.organization, edge.organization, edge.asn, false);
+    trustedEdge !== null &&
+    trustedEdge.latitude !== null &&
+    trustedEdge.longitude !== null &&
+    Boolean(trustedEdge.countryCode);
+  const edgeHasCity = Boolean(trustedEdge?.countryCode && trustedEdge.city);
+  if (trustedEdge && (edgeHasCoords || edgeHasCity)) {
+    const net = normalizeIspAndOrg(
+      trustedEdge.organization,
+      trustedEdge.organization,
+      trustedEdge.asn,
+      false
+    );
     return {
       publicIp: visitorIp,
-      city: edge.city || 'Unknown',
-      region: edge.region || 'Unknown',
-      country: edge.country || countryNameFromCode(edge.countryCode),
-      countryCode: edge.countryCode,
-      latitude: edge.latitude,
-      longitude: edge.longitude,
+      city: trustedEdge.city || 'Unknown',
+      region: trustedEdge.region || 'Unknown',
+      country: trustedEdge.country || countryNameFromCode(trustedEdge.countryCode),
+      countryCode: trustedEdge.countryCode,
+      latitude: trustedEdge.latitude,
+      longitude: trustedEdge.longitude,
       isp: net.isp,
       org: net.org,
-      asn: net.asn || edge.asn || 'Unknown',
-      timezone: edge.timezone || undefined,
+      asn: net.asn || trustedEdge.asn || 'Unknown',
+      timezone: trustedEdge.timezone || undefined,
       isVpnOrHosting: false,
       isIpVerified: true,
       isLocationVerified: true,
       locationSource: 'edge',
-      locationPrecision: edge.city ? 'city' : 'country',
-      isTor: edge.isTorNetwork,
-      isTorExit: edge.isTorNetwork,
+      locationPrecision: trustedEdge.city ? 'city' : 'country',
+      isTor: trustedEdge.isTorNetwork,
+      isTorExit: trustedEdge.isTorNetwork,
     };
   }
 
@@ -6199,6 +6231,9 @@ app.get('/api/intel/geolocation', async (req, res) => {
   try {
     const { ip: visitorIp, isPublic } = extractVisitorIp(req);
     const edgeGeo = extractEdgeGeo(req);
+    // A `hint` edge result is evidence only: no edge-derived value below may become a
+    // verification flag, ASN claim, Tor verdict, locationSource:'edge' or merged location.
+    const edgeTrusted = edgeGeo.trusted === true;
 
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(visitorIp, isPublic, { cacheWrite: false, edge: edgeGeo }),
@@ -6209,11 +6244,11 @@ app.get('/api/intel/geolocation', async (req, res) => {
     // registry → Team Cymru. A placeholder ISP is replaced by the resolved operator.
     // asnEnricher's edge tier requires BOTH the ASN number and the organization, so the
     // edge-reported org must be forwarded or the zero-cost tier never fires.
-    const edgeAsnNumber = Number.parseInt(edgeGeo.asn.replace(/^AS/i, ''), 10);
+    const edgeAsnNumber = Number.parseInt((edgeTrusted ? edgeGeo.asn : '').replace(/^AS/i, ''), 10);
     const enrichedNetwork = await enrichNetwork(visitorIp, {
       asn: Number.isInteger(edgeAsnNumber) && edgeAsnNumber > 0 ? edgeAsnNumber : undefined,
-      asOrganization: edgeGeo.organization || undefined,
-      country: edgeGeo.countryCode || undefined,
+      asOrganization: (edgeTrusted ? edgeGeo.organization : '') || undefined,
+      country: (edgeTrusted ? edgeGeo.countryCode : '') || undefined,
     });
     const placeholderIspBefore =
       isMissingGeoValue(location.isp) ||
@@ -6238,7 +6273,7 @@ app.get('/api/intel/geolocation', async (req, res) => {
     }
 
     const knownAsnLabel =
-      normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeGeo.asn) || '';
+      normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeTrusted ? edgeGeo.asn : '') || '';
     const stillPlaceholder =
       isMissingGeoValue(location.isp) ||
       /^autonomous system\b/i.test(location.isp) ||
@@ -6269,9 +6304,10 @@ app.get('/api/intel/geolocation', async (req, res) => {
     res.json({
       location: {
         ...location,
-        isTor: Boolean(location.isTor) || edgeGeo.isTorNetwork,
-        isTorExit: Boolean(location.isTorExit) || edgeGeo.isTorNetwork,
-        locationSource: location.locationSource ?? (edgeGeo.countryCode ? 'edge' : 'provider'),
+        isTor: Boolean(location.isTor) || (edgeTrusted && edgeGeo.isTorNetwork),
+        isTorExit: Boolean(location.isTorExit) || (edgeTrusted && edgeGeo.isTorNetwork),
+        locationSource:
+          location.locationSource ?? (edgeTrusted && edgeGeo.countryCode ? 'edge' : 'provider'),
         locationPrecision: !isMissingGeoValue(location.city)
           ? 'city'
           : !isMissingGeoValue(location.region)
@@ -6365,7 +6401,23 @@ app.get('/api/health', async (req, res) => {
  * `src/lib/geoFallbacks.ts` so the same normalisation is shared with the collector.
  */
 function extractEdgeGeo(req: express.Request): EdgeGeoHeaders {
-  return readEdgeGeoHeaders(req.headers as EdgeHeaderBag);
+  const headers = req.headers as EdgeHeaderBag;
+  if (process.env.EDGE_GEO_VERIFY === '1') {
+    let verifier: Parameters<typeof readEdgeGeoHeaders>[1];
+    try {
+      verifier = makeEdgeGeoVerifier(VISITOR_HMAC_KEYS);
+    } catch {
+      // Fail closed: an always-rejecting verifier keeps the call total on bad key-ring input.
+      verifier = () => false;
+    }
+    // readEdgeGeoHeaders is pure/non-throwing; its own signature check is guarded as well.
+    return readEdgeGeoHeaders(headers, verifier);
+  }
+  // No verifier (EDGE_GEO_VERIFY != '1'): unsigned Worker payloads AND signed envelopes
+  // without a verifier are still decoded, but demoted to `source: 'hint', trusted: false`
+  // evidence only — NOT full trust. Raw Vercel / Cloudflare headers are untrusted too.
+  // Every downstream trust claim must gate on `trusted === true`.
+  return readEdgeGeoHeaders(headers);
 }
 
 /**
@@ -8717,10 +8769,14 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       () => 'unknown' as TorExitVerdict
     );
 
-    // Edge headers (Vercel / Cloudflare) are merged field by field onto whatever the
-    // provider cascade returned. A rate-limited or cold-start provider can no longer blank
-    // the location: city / region / country / lat / lon / timezone survive from the edge.
+    // Edge evidence is merged field by field onto whatever the provider cascade returned.
+    // Only MAC-verified Worker data can fill a missing city / region / country / lat / lon /
+    // timezone; `hint` values are evidence only and are ignored by mergeLocationWithEdge().
     const edgeGeo = extractEdgeGeo(req);
+    // Only MAC-verified Worker evidence may back a trust claim here. `hint` edge values are
+    // evidence only: they are never promoted into location flags, ASN claims, Tor verdicts,
+    // timezone hints, geo-parity fields or requestContext.edgeNetworkFlags.netFlags.
+    const edgeTrusted = edgeGeo.trusted === true;
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(extractedIp, isPublic, { edge: edgeGeo }),
       edgeGeo
@@ -8740,11 +8796,15 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       const hintLat =
         typeof clientGeoHint.latitude === 'number' && Number.isFinite(clientGeoHint.latitude)
           ? clientGeoHint.latitude
-          : edgeGeo.latitude;
+          : edgeTrusted
+          ? edgeGeo.latitude
+          : null;
       const hintLon =
         typeof clientGeoHint.longitude === 'number' && Number.isFinite(clientGeoHint.longitude)
           ? clientGeoHint.longitude
-          : edgeGeo.longitude;
+          : edgeTrusted
+          ? edgeGeo.longitude
+          : null;
       const hintCity = typeof clientGeoHint.city === 'string' ? clientGeoHint.city.trim() : '';
       const hintRegion =
         typeof clientGeoHint.region === 'string' ? clientGeoHint.region.trim() : '';
@@ -8762,23 +8822,26 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       location = {
         ...location,
         city: isMissingGeoValue(location.city)
-          ? hintCity || edgeGeo.city || 'Unknown'
+          ? hintCity || (edgeTrusted ? edgeGeo.city : '') || 'Unknown'
           : location.city,
         region: isMissingGeoValue(location.region)
-          ? hintRegion || edgeGeo.region || 'Unknown'
+          ? hintRegion || (edgeTrusted ? edgeGeo.region : '') || 'Unknown'
           : location.region,
         country: isMissingGeoValue(location.country)
-          ? countryNameFromCode(hintCountryCode) || hintCountry || edgeGeo.country || 'Unknown'
+          ? countryNameFromCode(hintCountryCode) ||
+            hintCountry ||
+            (edgeTrusted ? edgeGeo.country : '') ||
+            'Unknown'
           : location.country,
         countryCode:
           location.countryCode ||
           hintCountryCode.toUpperCase() ||
-          edgeGeo.countryCode,
+          (edgeTrusted ? edgeGeo.countryCode : ''),
         latitude: location.latitude !== null ? location.latitude : hintLat,
         longitude: location.longitude !== null ? location.longitude : hintLon,
         isp: ispIsPlaceholder ? hintNet.isp : location.isp,
         org: isMissingGeoValue(location.org) ? hintNet.org : location.org,
-        asn: normalizeAsnLabel(location.asn) || hintNet.asn || edgeGeo.asn,
+        asn: normalizeAsnLabel(location.asn) || hintNet.asn || (edgeTrusted ? edgeGeo.asn : ''),
         isVpnOrHosting: location.isVpnOrHosting || hintNet.isVpnOrHosting,
         isIpVerified: true,
         isLocationVerified:
@@ -8794,11 +8857,11 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // rather than "Standard Network"; a real ISP name is never overwritten.
     // asnEnricher's edge tier requires BOTH the ASN number and the organization, so the
     // edge-reported org must be forwarded or the zero-cost tier never fires.
-    const edgeAsnNumber = Number.parseInt(edgeGeo.asn.replace(/^AS/i, ''), 10);
+    const edgeAsnNumber = Number.parseInt((edgeTrusted ? edgeGeo.asn : '').replace(/^AS/i, ''), 10);
     const enrichedNetwork = await enrichNetwork(extractedIp, {
       asn: Number.isInteger(edgeAsnNumber) && edgeAsnNumber > 0 ? edgeAsnNumber : undefined,
-      asOrganization: edgeGeo.organization || undefined,
-      country: edgeGeo.countryCode || undefined,
+      asOrganization: (edgeTrusted ? edgeGeo.organization : '') || undefined,
+      country: (edgeTrusted ? edgeGeo.countryCode : '') || undefined,
     });
     const placeholderIspBefore =
       isMissingGeoValue(location.isp) ||
@@ -8826,7 +8889,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // Numeric ASN known, organisation still unknown: resolve the name only, then degrade
     // to `AS<number>`. The Tor / bot engines read `location.asn`, so the label stays exact.
     const knownAsnLabel =
-      normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeGeo.asn) || '';
+      normalizeAsnLabel(location.asn) || normalizeAsnLabel(edgeTrusted ? edgeGeo.asn : '') || '';
     const stillPlaceholder =
       isMissingGeoValue(location.isp) ||
       /^autonomous system\b/i.test(location.isp) ||
@@ -8846,20 +8909,24 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     }
 
     // Geo parity — thread the edge's real (never fabricated) fields through LocationInfo so the
-    // Event JSON and the envelope can stop inventing accuracy_radius / subdivisions. Everything
-    // is additive and sourced from the Worker-sealed edge headers or the ASN enrichment result.
-    const continent = parseContinentValue(edgeGeo.continent);
+    // Event JSON and the envelope can stop inventing accuracy_radius / subdivisions. Only
+    // MAC-verified Worker fields are used here; the remaining fallback is the ASN enrichment
+    // result, never an untrusted edge hint.
+    const continent = parseContinentValue(edgeTrusted ? edgeGeo.continent : '');
     const edgeGeoParity: EdgeEnrichedLocation = {
       ...location,
       continent: continent.name || undefined,
       continentCode: continent.code || undefined,
-      postalCode: edgeGeo.postalCode || undefined,
-      subdivisionIso: edgeGeo.regionCode || undefined,
+      postalCode: (edgeTrusted ? edgeGeo.postalCode : '') || undefined,
+      subdivisionIso: (edgeTrusted ? edgeGeo.regionCode : '') || undefined,
       accuracyRadiusKm:
-        typeof edgeGeo.accuracyRadius === 'number' && Number.isFinite(edgeGeo.accuracyRadius)
+        edgeTrusted &&
+        typeof edgeGeo.accuracyRadius === 'number' &&
+        Number.isFinite(edgeGeo.accuracyRadius)
           ? edgeGeo.accuracyRadius
           : null,
-      asnNetwork: edgeGeo.asnNetwork || enrichedNetwork.asn_network || undefined,
+      // The provider/registry prefix is not an edge claim and survives independently.
+      asnNetwork: (edgeTrusted ? edgeGeo.asnNetwork : '') || enrichedNetwork.asn_network || undefined,
     };
     location = edgeGeoParity;
 
@@ -9450,22 +9517,25 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       });
     }
 
-    // Geo Fix 2 — the IP timezone is EVIDENCE about the network path, so the sealed edge geo
-    // (request.cf via the Worker envelope) is the primary source. The client-posted geo hint
+    // Geo Fix 2 — the IP timezone is EVIDENCE about the network path, so the MAC-verified
+    // sealed edge geo (request.cf via the Worker envelope) is the primary source. The client-posted geo hint
     // is whatever the page's JS believes and is trivially forged or stale, so it is a
     // LAST-RESORT fallback only. When the edge reports a US regionCode but no timezone, the
     // subdivision→IANA fallback in src/lib/geoFallbacks.ts supplies the zone from that same
     // first-party edge evidence (client hint still outranks nothing — it applies last).
     const clientTimezoneHint =
       typeof clientGeoHint?.timezone === 'string' ? clientGeoHint.timezone.trim() : '';
-    const edgeRegionTimezone =
-      edgeGeo.countryCode === 'US'
+    // Edge timezone evidence is admitted only when MAC-verified; a `hint` country/region/
+    // timezone is untrusted and must never become the IP timezone hint.
+    const edgeRegionTimezone = edgeTrusted
+      ? edgeGeo.countryCode === 'US'
         ? usRegionCodeToTimezone(edgeGeo.regionCode)
         : edgeGeo.countryCode === 'PR'
         ? usRegionCodeToTimezone('PR')
-        : '';
+        : ''
+      : '';
     const ipTimezoneHint =
-      edgeGeo.timezone ||
+      (edgeTrusted ? edgeGeo.timezone : '') ||
       edgeRegionTimezone ||
       clientTimezoneHint ||
       '';
@@ -9951,7 +10021,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       location.publicIp,
       location,
       torLookupTarget === extractedIp.trim().toLowerCase() ? torLookupPromise : undefined,
-      edgeGeo.isTorNetwork
+      edgeTrusted && edgeGeo.isTorNetwork
     );
     const torExitNode = torStatus.isExit;
 
@@ -9960,7 +10030,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // the resolved city and coordinates belong to the exit relay, not the visitor: they are
     // exposed separately as `networkLocation` so the UI can label them honestly.
     const isTorExit = torStatus.isExit;
-    const isTor = isTorExit || edgeGeo.isTorNetwork || Boolean(location.isTor);
+    const isTor = isTorExit || (edgeTrusted && edgeGeo.isTorNetwork) || Boolean(location.isTor);
     const networkTypeLabel = String(classification.networkType || '');
     const isProxyOrVpn =
       Boolean(location.isProxyOrVpn) ||
@@ -10153,10 +10223,12 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         replayDetected: envelopeVerdict.replayDetected,
         requestIntegrityReason: envelopeVerdict.requestIntegrityReason,
         requestNonce: envelopeVerdict.requestNonce,
-        // Compiled net-intel flags sealed by the Worker edge (x-intel-edge-geo).
+        // Compiled net-intel flags are only real when the Worker envelope was MAC-verified.
+        // A `hint` edge payload can forge them, so it contributes no flags at all (this also
+        // keeps requestContext.edgeNetworkFlags.netFlags -> proxyTruth.networkFlags clean).
         edgeNetworkFlags: {
-          netFlags: edgeGeo.netFlags,
-          netFlagsSources: edgeGeo.netFlagsSources,
+          netFlags: edgeTrusted ? edgeGeo.netFlags : null,
+          netFlagsSources: edgeTrusted ? edgeGeo.netFlagsSources : '',
         },
         // Real edge RTT feeds only the labelled RTT-based light-distance estimate in vpn_methods.
         clientTcpRttMs: edgeTransportForTrust.clientTcpRtt,
@@ -11207,7 +11279,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       // Idempotent: existing deployments get the identity tables on first request even if
       // the process booted before this schema version.
       ensureIdentitySchema(db);
-      markSchemaMigration(db, 'v4-canonical-identity');
+      markSchemaMigration(db, 'v5-tamper-hardening-edge-geo');
       upsertVisitorProfile(db, visitorId, identityProfile, identityHardwareFingerprint, nowUtc);
       upsertBlocks(db, visitorId, blockKeysFor(identityProfile), nowUtc);
       // 512-bit SimHash over the canonical identity profile. Bands are written only when the

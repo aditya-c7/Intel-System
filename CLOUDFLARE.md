@@ -49,6 +49,8 @@ Web Bot Auth (RFC 9421) verification runs at the edge using the shared `WBA_TRUS
 
 Secrets are set manually with `wrangler secret put`; no auto-deploy pipeline sets them. `VISITOR_HMAC_SECRET` must be a private random value of at least 32 characters, kept stable across deployments, and never committed. Missing or short values return JSON 503 instead of silently using a public fallback, and also disable the `intel_wba` cookie. `IPINFO_TOKEN` is optional. Never put tokens or secrets in logs, screenshots, or issue reports.
 
+Edge-derived geo/transport data is sealed in `x-intel-edge-geo` and HMAC-signed by the Worker with `VISITOR_HMAC_SECRET` (≥32 chars). The origin trusts that header only when the plain, non-secret var `EDGE_GEO_VERIFY=1` is set in `wrangler.jsonc`; no `wrangler secret put` is needed for the flag. Unsigned envelopes, signed envelopes read without the flag, and rejected signatures are carried only as untrusted hints or blanked — never as verified location, Tor, ASN, or network-flag evidence. Key rotation uses `VISITOR_HMAC_SECRET_PREVIOUS`, which the verifier walks alongside the current key. Set the flag only where a signing Worker fronts the origin.
+
 `wrangler.jsonc` enables `observability` (`{ "enabled": true }`), so Worker logs and metrics are available in the Cloudflare dashboard. Use them with the verification steps below to confirm real request and CPU usage after deployment.
 
 ## Cost model (calculated estimates, not measured quotas)

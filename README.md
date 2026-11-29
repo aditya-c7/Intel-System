@@ -68,7 +68,7 @@ Proxy signals include `Proxy-Authorization`, `Proxy-Connection`, a non-CDN `Via`
 
 Only `POST /api/visitor/identify` writes to storage. `GET /api/health`, `GET /api/network/ping`, and `GET /api/intel/geolocation` perform no row writes, and a blocked daily write quota returns a normal `200` with cached or signed-backup data instead of an error.
 
-Location is resolved from Cloudflare `request.cf` first, then a provider consensus, and a map pin is drawn only when its coordinate fits the reported country. For Tor, VPN and proxy traffic the city and pin describe the egress node and are labelled as such, never as the visitor's physical location.
+Location is resolved from Cloudflare `request.cf` first, then a provider consensus, and a map pin is drawn only when its coordinate fits the reported country. The Worker-to-origin `x-intel-edge-geo` header is HMAC-signed with `VISITOR_HMAC_SECRET`; the origin trusts it only when `EDGE_GEO_VERIFY=1` is set in the Worker config. Unsigned, signed-without-verifier, or rejected payloads are carried only as an untrusted hint and cannot establish a verified location. For Tor, VPN and proxy traffic the city and pin describe the egress node and are labelled as such, never as the visitor's physical location.
 
 </details>
 

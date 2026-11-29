@@ -160,6 +160,43 @@ const UNTRUSTED_FORWARD_HEADERS = [
   'cf-client-rtt',
   'cf-rtt',
   'cf-request-rtt',
+  // D2: every remaining geo lookalike the server's geoFallbacks.ts still recognises. A
+  // client-supplied copy must never survive to compete with the Worker-stamped (signed)
+  // x-intel-edge-geo envelope; the edge header is the only geo authority on this path.
+  'x-intel-geo',
+  'x-intel-edge-geo-sig',
+  'x-intel-edge-geo-signature',
+  'x-intel-edge-country',
+  'x-intel-edge-region',
+  'x-intel-edge-region-code',
+  'x-intel-edge-city',
+  'x-intel-edge-latitude',
+  'x-intel-edge-longitude',
+  'x-intel-edge-timezone',
+  'x-intel-edge-asn',
+  'x-intel-ip-region-code',
+  'x-intel-ip-continent',
+  'x-intel-ip-accuracy-radius',
+  'x-intel-ip-as-network',
+  'x-vercel-ip-asn',
+  'x-vercel-ip-as-organization',
+  'x-vercel-ip-accuracy-radius',
+  'x-vercel-ip-as-network',
+  'cf-ipcountry',
+  'cf-ipcity',
+  'cf-region',
+  'cf-region-code',
+  'cf-regioncode',
+  'cf-timezone',
+  'cf-iplatitude',
+  'cf-iplongitude',
+  'cf-asn',
+  'cf-postal-code',
+  'cf-ipcontinent',
+  'cf-continent',
+  'cf-ipaccuracy-radius',
+  'cf-as-network',
+  'cf-asn-network',
 ];
 
 /** Document headers that would pin a stale/cached copy of a UA-specific verdict. */
@@ -394,7 +431,7 @@ function normalizedRtt(cf, transport) {
   };
 }
 
-function buildEdgeGeoHeader(request) {
+async function buildEdgeGeoHeader(request, env) {
   const cf = request.cf || {};
   const botManagement = cf.botManagement;
   const httpProtocol = cfString(cf.httpProtocol);
@@ -511,6 +548,19 @@ function buildEdgeGeoHeader(request) {
       clientQuicRtt: observedQuicRtt,
     },
   };
+  // D2: seal the exact bytes that are signed. The HMAC covers JSON.stringify(payload) BEFORE
+  // the signature field is appended, so a verifier only has to remove `sig` and re-stringify
+  // the remaining object (same key insertion order) to reproduce these bytes. Signing is
+  // opt-in: an absent / short secret leaves the envelope unsigned, exactly as before.
+  const secret = env && typeof env.VISITOR_HMAC_SECRET === 'string' ? env.VISITOR_HMAC_SECRET : '';
+  if (secret.length >= 32) {
+    try {
+      const signedPayloadText = JSON.stringify(payload);
+      payload.sig = await hmacSha256Hex(secret, signedPayloadText);
+    } catch {
+      // A crypto failure degrades to an unsigned envelope; it never rejects the request.
+    }
+  }
   return encodeURIComponent(JSON.stringify(payload));
 }
 
@@ -758,7 +808,7 @@ function strictOriginMismatch(request) {
  * address. Any inbound geo/IP header is deleted and replaced, which closes the spoofing
  * path where a client could send `x-vercel-ip-country` through Cloudflare untouched.
  */
-async function forwardApiRequest(request) {
+async function forwardApiRequest(request, env) {
   const headers = new Headers(request.headers);
   for (const name of UNTRUSTED_FORWARD_HEADERS) headers.delete(name);
 
@@ -802,7 +852,7 @@ async function forwardApiRequest(request) {
     headers.delete('cf-connecting-ip');
     headers.delete('x-forwarded-for');
   }
-  headers.set(EDGE_GEO_HEADER, buildEdgeGeoHeader(request));
+  headers.set(EDGE_GEO_HEADER, await buildEdgeGeoHeader(request, env));
 
   // Additive diagnostics: mirror the exact `intelDiag=1` opt-in to the upstream request.
   applyDiagHeader(headers, request);
@@ -1397,7 +1447,7 @@ async function handleApi(request, env, pathname, verdict) {
     return await apiResponseWithVerdict(Response.json({ error: 'Configure VISITOR_HMAC_SECRET with at least 32 characters.' }, { status: 503 }), env, request, verdict);
   }
   try {
-    const forwardedRequest = await forwardApiRequest(request);
+    const forwardedRequest = await forwardApiRequest(request, env);
     // Visitor routes need request-scoped Durable-Object SQLite access; every other API
     // route runs statelessly so it cannot consume the daily row-write quota.
     const persistent =
@@ -1575,7 +1625,7 @@ export class VisitorStore extends DurableObject {
         try {
           this.database
             .prepare('INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)')
-            .run('v4-canonical-identity', new Date().toISOString());
+            .run('v5-tamper-hardening-edge-geo', new Date().toISOString());
         } catch (error) {
           console.error('VisitorStore migration marker deferred:', error);
         }

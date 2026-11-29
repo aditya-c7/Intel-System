@@ -8,6 +8,9 @@
  *  - confidence is derived from accuracy only; coordinates affect only the id
  *  - hostile input (throwing getters, proxies, symbols, primitives) never throws
  *  - the additive API v4 `hex_proximity` field is emitted only for a fixed result
+ *  - sealed edge geo: unsigned/signed-without-verifier payloads are untrusted hints, a
+ *    rejected MAC blanks every field with no IP-header fallback, and no edge value is
+ *    ever scored or merged unless the MAC was verified
  *
  *   npx tsx scripts/test-geo-bridge.ts
  *
@@ -16,8 +19,17 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
+import { makeEdgeGeoVerifier } from '../src/lib/edgeGeoVerify';
+import {
+  countryNameFromCode,
+  mergeLocationWithEdge,
+  readEdgeGeoHeaders,
+  type EdgeGeoHeaders,
+  type EdgeHeaderBag,
+} from '../src/lib/geoFallbacks';
 import {
   REASON_INVALID_FIX,
   REASON_OK,
@@ -27,6 +39,7 @@ import {
   type ResolveProximityInput,
   type ResolveProximityResult,
 } from '../src/lib/geoProximityBridge';
+import type { LocationInfo } from '../src/types/visitor';
 
 /* -------------------------------------------------------------------------- */
 /* Reporting                                                                   */
@@ -76,6 +89,117 @@ function resultOf(input: ResolveProximityInput | null | undefined): ResolveProxi
 function proxOf(input: ResolveProximityInput) {
   return resolveProximity(input).proximity;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Edge-geo header fixtures (sealed-envelope trust boundary)                   */
+/* -------------------------------------------------------------------------- */
+
+const EDGE_GEO_KEY = 'tamper-hardening-test-key-v1';
+
+/** A fully populated unsigned Worker payload — the values a client could forge. */
+const EDGE_GEO_FIELDS: Record<string, unknown> = {
+  country: 'NL',
+  city: 'Amsterdam',
+  region: 'North Holland',
+  regionCode: 'NH',
+  timezone: 'Europe/Amsterdam',
+  latitude: '52.37',
+  longitude: '4.89',
+  asn: '15169',
+  organization: 'Google LLC',
+  postalCode: '1012 AB',
+  continent: 'EU',
+  accuracyRadius: '5',
+  asnNetwork: '142.250.0.0/15',
+  netFlags: '0',
+  netFlagsSources: 'registry',
+};
+
+/** URI-encoded JSON of an unsigned Worker payload (no reserved MAC field). */
+function unsignedEdgeGeo(payload: Record<string, unknown>): string {
+  return encodeURIComponent(JSON.stringify(payload));
+}
+
+/**
+ * Signs the exact JSON text of `payload`, then appends the `sig` field — the same byte order the
+ * verifier reconstructs. `signature` overrides the digest to build a rejected envelope.
+ */
+function sealedEdgeGeo(
+  payload: Record<string, unknown>,
+  options: { key?: string; signature?: string } = {}
+): string {
+  const signedText = JSON.stringify(payload);
+  const signature =
+    options.signature ??
+    createHmac('sha256', options.key ?? EDGE_GEO_KEY).update(signedText).digest('hex');
+  return encodeURIComponent(JSON.stringify({ ...payload, sig: signature }));
+}
+
+function edgeHeaders(raw: string, extra: EdgeHeaderBag = {}): EdgeHeaderBag {
+  return { ...extra, 'x-intel-edge-geo': raw };
+}
+
+/** Raw platform headers a successful forgery would otherwise fall back to. */
+const RAW_IP_HEADERS: EdgeHeaderBag = {
+  'x-vercel-id': 'iad1::edge',
+  'x-vercel-ip-country': 'US',
+  'x-vercel-ip-city': 'Seattle',
+  'x-vercel-ip-latitude': '47.6062',
+  'x-vercel-ip-longitude': '-122.3321',
+  'x-vercel-ip-as-number': '12345',
+  'x-vercel-ip-as-organization': 'Raw IP Org',
+  'cf-ipcountry': 'US',
+  'cf-ipcity': 'Seattle',
+  'cf-iplatitude': '47.6062',
+  'cf-iplongitude': '-122.3321',
+  'cf-asn': '12345',
+  'cf-ray': 'abc123',
+};
+
+/** The fail-closed result: every value blank, verification never claimed. */
+const BLANK_EDGE_GEO: EdgeGeoHeaders = {
+  city: '',
+  region: '',
+  country: '',
+  countryCode: '',
+  timezone: '',
+  latitude: null,
+  longitude: null,
+  asn: '',
+  organization: '',
+  postalCode: '',
+  regionCode: '',
+  continent: '',
+  accuracyRadius: null,
+  asnNetwork: '',
+  netFlags: null,
+  netFlagsSources: '',
+  isTorNetwork: false,
+  trusted: false,
+  source: 'unverified',
+};
+
+const EDGE_GEO_RESULT_KEYS = [
+  'accuracyRadius',
+  'asn',
+  'asnNetwork',
+  'city',
+  'continent',
+  'country',
+  'countryCode',
+  'isTorNetwork',
+  'latitude',
+  'longitude',
+  'netFlags',
+  'netFlagsSources',
+  'organization',
+  'postalCode',
+  'region',
+  'regionCode',
+  'source',
+  'timezone',
+  'trusted',
+].sort();
 
 /* -------------------------------------------------------------------------- */
 
@@ -579,6 +703,176 @@ function run(): void {
     for (const forbidden of ['ip', 'city', 'geohash', '1.2.3.4', 'latitude', 'longitude', '52.37', '4.89', 'proof', 'verified', 'identity']) {
       assert.ok(!serialized.includes(forbidden), `field leaked ${forbidden}: ${serialized}`);
     }
+  });
+
+  section('I. Edge-geo header trust boundary (readEdgeGeoHeaders)');
+
+  check('I1', 'unsigned x-intel-edge-geo -> parsed hint with trusted:false / source:hint', () => {
+    const result = readEdgeGeoHeaders(edgeHeaders(unsignedEdgeGeo(EDGE_GEO_FIELDS)));
+    assert.equal(result.source, 'hint');
+    assert.equal(result.trusted, false);
+    assert.equal(result.city, 'Amsterdam');
+    assert.equal(result.countryCode, 'NL');
+    assert.equal(result.country, countryNameFromCode('NL'));
+    assert.ok(result.country.length > 0);
+    assert.equal(result.latitude, 52.37);
+    assert.equal(result.longitude, 4.89);
+    assert.equal(result.asn, 'AS15169');
+    assert.equal(result.organization, 'Google LLC');
+    assert.equal(result.accuracyRadius, 5);
+    assert.equal(result.asnNetwork, '142.250.0.0/15');
+    assert.equal(result.netFlags, 0);
+    assert.equal(result.netFlagsSources, 'registry');
+    assert.equal(result.isTorNetwork, false);
+  });
+
+  check('I2', 'Tor marker (T1) in an unsigned hint is decoded as evidence, never trusted', () => {
+    const result = readEdgeGeoHeaders(
+      edgeHeaders(
+        unsignedEdgeGeo({
+          country: 'T1',
+          latitude: '51.5',
+          longitude: '-0.12',
+          asn: '9001',
+          netFlags: '8',
+        })
+      )
+    );
+    assert.equal(result.isTorNetwork, true);
+    assert.equal(result.countryCode, '');
+    assert.equal(result.country, '');
+    assert.equal(result.latitude, 51.5);
+    assert.equal(result.longitude, -0.12);
+    assert.equal(result.asn, 'AS9001');
+    assert.equal(result.netFlags, 8);
+    assert.equal(result.source, 'hint');
+    assert.equal(result.trusted, false);
+  });
+
+  check('I3', 'signed envelope read WITHOUT a verifier remains a hint (no implicit trust)', () => {
+    const result = readEdgeGeoHeaders(edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)));
+    assert.equal(result.source, 'hint');
+    assert.equal(result.trusted, false);
+    assert.equal(result.countryCode, 'NL');
+    assert.equal(result.latitude, 52.37);
+    assert.equal(result.asn, 'AS15169');
+  });
+
+  check('I4', 'valid MAC + matching key -> trusted:true / source:cloudflare, fields preserved', () => {
+    const result = readEdgeGeoHeaders(
+      edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)),
+      makeEdgeGeoVerifier([EDGE_GEO_KEY])
+    );
+    assert.equal(result.trusted, true);
+    assert.equal(result.source, 'cloudflare');
+    assert.equal(result.city, 'Amsterdam');
+    assert.equal(result.countryCode, 'NL');
+    assert.equal(result.country, countryNameFromCode('NL'));
+    assert.equal(result.latitude, 52.37);
+    assert.equal(result.longitude, 4.89);
+    assert.equal(result.asn, 'AS15169');
+    assert.equal(result.asnNetwork, '142.250.0.0/15');
+    assert.equal(result.netFlags, 0);
+    assert.equal(result.netFlagsSources, 'registry');
+
+    // A stale key earlier in the ring must not prevent a later match.
+    const rotated = readEdgeGeoHeaders(
+      edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)),
+      makeEdgeGeoVerifier(['retired-key', EDGE_GEO_KEY])
+    );
+    assert.equal(rotated.trusted, true);
+    assert.equal(rotated.source, 'cloudflare');
+  });
+
+  check('I5', 'rejected MAC (wrong key or tampered signature) -> fully blank unverified result', () => {
+    const wrongKey = readEdgeGeoHeaders(
+      edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)),
+      makeEdgeGeoVerifier(['a-different-key'])
+    );
+    const tampered = readEdgeGeoHeaders(
+      edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS, { signature: '0'.repeat(64) })),
+      makeEdgeGeoVerifier([EDGE_GEO_KEY])
+    );
+    assert.deepEqual(wrongKey, BLANK_EDGE_GEO);
+    assert.deepEqual(tampered, BLANK_EDGE_GEO);
+  });
+
+  check('I6', 'bad-signature header does NOT fall back to raw Vercel/Cloudflare IP headers', () => {
+    const bad = sealedEdgeGeo(EDGE_GEO_FIELDS, { signature: '0'.repeat(64) });
+    const verify = makeEdgeGeoVerifier([EDGE_GEO_KEY]);
+    const withIp = readEdgeGeoHeaders(edgeHeaders(bad, RAW_IP_HEADERS), verify);
+    assert.deepEqual(withIp, readEdgeGeoHeaders(edgeHeaders(bad), verify));
+    assert.deepEqual(withIp, BLANK_EDGE_GEO);
+    const serialized = JSON.stringify(withIp);
+    for (const forbidden of ['Seattle', '47.6062', '-122.3321', '12345', 'Raw IP Org']) {
+      assert.ok(!serialized.includes(forbidden), `raw IP value leaked: ${forbidden}`);
+    }
+  });
+
+  check('I7', 'hint payload is not merged with raw IP headers (no IP fallback for untrusted evidence)', () => {
+    const raw = unsignedEdgeGeo(EDGE_GEO_FIELDS);
+    const withIp = readEdgeGeoHeaders(edgeHeaders(raw, RAW_IP_HEADERS));
+    assert.deepEqual(withIp, readEdgeGeoHeaders(edgeHeaders(raw)));
+    assert.equal(withIp.city, 'Amsterdam');
+    assert.equal(withIp.countryCode, 'NL');
+    assert.equal(withIp.trusted, false);
+    assert.equal(withIp.source, 'hint');
+    const serialized = JSON.stringify(withIp);
+    for (const forbidden of ['Seattle', '47.6062', '-122.3321', 'AS12345', 'Raw IP Org']) {
+      assert.ok(!serialized.includes(forbidden), `raw IP value leaked: ${forbidden}`);
+    }
+  });
+
+  check('I8', 'edge-geo read emits only observation fields — no score / verdict / confidence', () => {
+    const verify = makeEdgeGeoVerifier([EDGE_GEO_KEY]);
+    const results = [
+      readEdgeGeoHeaders(edgeHeaders(unsignedEdgeGeo(EDGE_GEO_FIELDS))),
+      readEdgeGeoHeaders(edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)), verify),
+      readEdgeGeoHeaders(
+        edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS, { signature: '0'.repeat(64) })),
+        verify
+      ),
+    ];
+    for (const result of results) {
+      assert.deepEqual(Object.keys(result).sort(), EDGE_GEO_RESULT_KEYS);
+      const serialized = JSON.stringify(result);
+      for (const forbidden of ['score', 'risk', 'verdict', 'confidence', 'tier', 'isBot', 'botScore']) {
+        assert.ok(!serialized.includes(forbidden), `scoring field leaked: ${forbidden}`);
+      }
+    }
+  });
+
+  check('I9', 'untrusted edge geo never influences mergeLocationWithEdge (no scoring / verdict)', () => {
+    const base: LocationInfo = {
+      publicIp: '203.0.113.7',
+      city: 'Berlin',
+      region: 'Berlin',
+      country: 'Germany',
+      countryCode: 'DE',
+      latitude: 52.52,
+      longitude: 13.405,
+      isp: 'Example ISP',
+      org: 'Example Org',
+      asn: 'AS64496',
+      isVpnOrHosting: false,
+      isIpVerified: true,
+      isLocationVerified: true,
+    };
+    const verify = makeEdgeGeoVerifier([EDGE_GEO_KEY]);
+    const baseline = mergeLocationWithEdge(base, readEdgeGeoHeaders({}));
+    const hint = readEdgeGeoHeaders(edgeHeaders(unsignedEdgeGeo(EDGE_GEO_FIELDS)));
+    const rejected = readEdgeGeoHeaders(
+      edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS, { signature: '0'.repeat(64) })),
+      verify
+    );
+    assert.deepEqual(mergeLocationWithEdge(base, hint), baseline);
+    assert.deepEqual(mergeLocationWithEdge(base, rejected), baseline);
+    assert.equal(mergeLocationWithEdge(base, hint).countryCode, 'DE');
+
+    const trusted = readEdgeGeoHeaders(edgeHeaders(sealedEdgeGeo(EDGE_GEO_FIELDS)), verify);
+    const mergedTrusted = mergeLocationWithEdge(base, trusted);
+    assert.equal(mergedTrusted.countryCode, 'NL');
+    assert.equal(mergedTrusted.asn, 'AS15169');
   });
 }
 

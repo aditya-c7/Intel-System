@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -73,6 +73,32 @@ try {
   // ---------------------------------------------------------------- phase A: live behaviour
   await start();
 
+  // D2 signing + strip contract (static). The Worker stamps x-intel-edge-geo on the OUTBOUND
+  // request to the backend, not on the HTTP response, so verify the source contract textually
+  // instead of expecting the header on a response. /api/health is a native route that never
+  // reaches forwardApiRequest, so the runtime non-reflection check below cannot prove stripping.
+  const workerSource = await readFile(new URL('../worker/index.js', import.meta.url), 'utf8');
+  for (const [label, marker] of [
+    ['env-aware edge-geo builder', 'async function buildEdgeGeoHeader(request, env)'],
+    ['exact HMAC input bytes', 'const signedPayloadText = JSON.stringify(payload)'],
+    ['sig appended after signing', 'payload.sig = await hmacSha256Hex(secret, signedPayloadText)'],
+    ['untrusted headers deleted before forwarding', 'for (const name of UNTRUSTED_FORWARD_HEADERS) headers.delete(name)'],
+    ['stamp on the forwarded request', 'headers.set(EDGE_GEO_HEADER, await buildEdgeGeoHeader(request, env))'],
+  ]) {
+    assert.ok(workerSource.includes(marker), `worker/index.js must contain ${label}: ${marker}`);
+  }
+
+  // The deny-list itself must cover the geo header and both forwarded-IP spellings.
+  const untrustedStart = workerSource.indexOf('const UNTRUSTED_FORWARD_HEADERS = [');
+  const untrustedEnd = workerSource.indexOf('];', untrustedStart);
+  assert.ok(untrustedStart >= 0 && untrustedEnd > untrustedStart,
+    'worker/index.js must declare UNTRUSTED_FORWARD_HEADERS');
+  const untrustedHeaders = workerSource.slice(untrustedStart, untrustedEnd);
+  for (const name of ['x-intel-edge-geo', 'x-forwarded-for', 'forwarded']) {
+    assert.ok(untrustedHeaders.includes(`'${name}'`),
+      `UNTRUSTED_FORWARD_HEADERS must list '${name}'`);
+  }
+
   const missing = await request('/api/not-found', { headers: { 'Sec-Fetch-Mode': 'navigate' } });
   assert.equal(missing.status, 404);
   assert.match(missing.headers.get('content-type'), /application\/json/);
@@ -93,6 +119,24 @@ try {
   const forbidden = await request(`/api/visitor/history/${identity.visitorId}`);
   assert.equal(forbidden.status, 403);
   await forbidden.text();
+
+  // Runtime smoke check only: a forged inbound x-intel-edge-geo must not be reflected and must
+  // not disturb the route (status 200). This native route does not exercise forwardApiRequest;
+  // stripping is asserted against the worker source above, not inferred from this request.
+  const forgedGeo = encodeURIComponent(JSON.stringify({
+    v: 1, country: 'ZZ', city: 'Forgedville', sig: 'f'.repeat(64),
+  }));
+  const withForgedGeo = await request('/api/health', {
+    headers: { 'x-intel-edge-geo': forgedGeo },
+  });
+  assert.equal(withForgedGeo.status, 200);
+  for (const [name, value] of withForgedGeo.headers) {
+    assert.ok(!`${name}: ${value}`.includes('Forgedville'),
+      `client-supplied geo must not be reflected in response header ${name}`);
+  }
+  const forgedBody = await withForgedGeo.text();
+  assert.ok(!forgedBody.includes('Forgedville'),
+    'client-supplied geo must not be reflected in the response body');
 
   for (const path of ['/', '/dashboard/deep-link']) {
     const page = await request(path, { headers: { 'Sec-Fetch-Mode': 'navigate' } });

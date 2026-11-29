@@ -18,6 +18,7 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 /* -------------------------------------------------------------------------- */
@@ -113,6 +114,15 @@ const HELPERS: Readonly<Record<string, HelperDefinition>> = Object.freeze({
     modulePath: '../src/shared/normalization/uaNormalizer.ts',
     functions: Object.freeze(['normalizeUserAgent']),
   }),
+  // D2: signed edge-geo regression group (pure verifier + pure geo helpers).
+  edgeGeoVerify: Object.freeze({
+    modulePath: '../src/lib/edgeGeoVerify.ts',
+    functions: Object.freeze(['makeEdgeGeoVerifier']),
+  }),
+  geoFallbacks: Object.freeze({
+    modulePath: '../src/lib/geoFallbacks.ts',
+    functions: Object.freeze(['readEdgeGeoHeaders', 'mergeLocationWithEdge']),
+  }),
 });
 
 type HelperFn = (...args: unknown[]) => unknown | Promise<unknown>;
@@ -156,11 +166,50 @@ async function loadHelper(name: string): Promise<LoadedHelper> {
   }
 }
 
+/**
+ * In-file helpers for the embedded D2 group only. Pure and deterministic: Node crypto is the
+ * only built-in used; no env, clock, timers, network, SDK or module-level mutable state. They
+ * exist so the group can build signed envelopes and compare results without new files or I/O.
+ */
+const FORBIDDEN_D2_FIELDS: ReadonlyArray<string> = Object.freeze([
+  'score', 'verdict', 'identity', 'alarm', 'timer', 'sdk', 'panel', 'deploy',
+]);
+
+const LOCAL_HELPERS: Readonly<Record<string, HelperFn>> = Object.freeze({
+  /** Deterministic HMAC over the exact UTF-8 bytes of the payload (mirrors edgeGeoVerify.ts). */
+  hmacSha256Hex: (key: unknown, payload: unknown): string =>
+    createHmac('sha256', String(key)).update(String(payload), 'utf8').digest('hex'),
+  /** Worker-equivalent header: append `sig` last (post-HMAC), or leave an unsigned envelope. */
+  edgeHeader: (payloadJson: unknown, signature?: unknown): string => {
+    const raw = String(payloadJson);
+    if (typeof signature === 'string' && signature.length > 0) {
+      const envelope = JSON.parse(raw) as Record<string, unknown>;
+      envelope.sig = signature;
+      return encodeURIComponent(JSON.stringify(envelope));
+    }
+    return encodeURIComponent(raw);
+  },
+  deepEqual: (a: unknown, b: unknown): { equal: boolean } => ({ equal: isDeepStrictEqual(a, b) }),
+  /** Structural guard: no score/verdict/identity/alarm/timer/SDK/panel fields may appear. */
+  forbiddenFields: (value: unknown): { count: number; keys: string[] } => {
+    const keys = value && typeof value === 'object' ? Object.keys(value as object) : [];
+    const found = keys.filter((key) =>
+      FORBIDDEN_D2_FIELDS.some((forbidden) => key.toLowerCase().includes(forbidden)),
+    );
+    return { count: found.length, keys: found };
+  },
+});
+
 /** Returns the function, or an explicit SKIP reason when the helper is missing. */
 async function resolveHelperFunction(
   name: string,
   fnName: string,
 ): Promise<{ fn: HelperFn | null; reason?: string }> {
+  // In-file helpers are resolved first; the frozen fixture registry is untouched.
+  if (name === 'local') {
+    const local = LOCAL_HELPERS[fnName];
+    return local ? { fn: local } : { fn: null, reason: `local helper '${fnName}' is missing` };
+  }
   const loaded = await loadHelper(name);
   if (!loaded.module) return { fn: null, reason: loaded.error };
   const candidate = loaded.module[fnName];
@@ -546,6 +595,207 @@ async function runCase(testCase: CaseDefinition): Promise<void> {
     (checksFail > 0 ? `, ${checksFail} failed` : ''));
 }
 
+/* -------------------------------------------------------------------------- */
+/* Embedded D2 regression group — signed edge geo                               */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Kept in this script (not the frozen fixture) so the golden fixture and its scenario set stay
+ * byte-for-byte untouched. Expectations are golden: never edit one to make a case green.
+ *
+ * Golden shape: a valid-MAC envelope is trusted; an unsigned Worker payload is decoded as a
+ * `hint` only; a bad MAC is blanked to `unverified`. Only a trusted edge may move the merged
+ * location, so hint/bad merges are byte-identical to each other and differ from the trusted
+ * merge. No edge result or merge result may publish score/verdict/identity/alarm/timer/SDK/
+ * panel fields — this wave adds zero deltas and zero side-effect surfaces.
+ */
+const D2_KEY = 'd2-edge-geo-verifier-key-0123456789abcdef';
+const D2_WRONG_KEY = 'd2-edge-geo-verifier-key-wrong-0123456789';
+const D2_PAYLOAD_JSON =
+  '{"city":"Austin","region":"Texas","regionCode":"TX","country":"US","timezone":"America/Chicago","latitude":"30.2672","longitude":"-97.7431","asn":"AS15169","organization":"Google LLC"}';
+const D2_BASE_LOCATION = Object.freeze({
+  country: 'United States',
+  countryCode: 'US',
+  city: '',
+  region: '',
+  latitude: null,
+  longitude: null,
+  timezone: '',
+  asn: '',
+  isp: '',
+  org: '',
+  isTor: false,
+  isTorExit: false,
+});
+
+const D2_CASE: CaseDefinition = deepFreeze<CaseDefinition>({
+  id: 'd2-signed-edge-geo-mac-integrity',
+  name: 'D2: valid MAC trusted, unsigned demoted to hint, bad MAC blanked, zero delta / side effects',
+  scenario: 'd2_signed_edge_geo_integrity',
+  input: {
+    key: D2_KEY,
+    wrongKey: D2_WRONG_KEY,
+    payloadJson: D2_PAYLOAD_JSON,
+    baseLocation: D2_BASE_LOCATION,
+  },
+  expected: [
+    {
+      // A genuine key ring produces the two-argument verifier readEdgeGeoHeaders expects.
+      id: 'd2_verifier',
+      helper: 'edgeGeoVerify',
+      fn: 'makeEdgeGeoVerifier',
+      args: [[{ $input: 'key' }]],
+      fields: [{ op: 'eq', path: 'length', value: 2 }],
+    },
+    {
+      id: 'd2_sig_valid',
+      helper: 'local',
+      fn: 'hmacSha256Hex',
+      args: [{ $input: 'key' }, { $input: 'payloadJson' }],
+      fields: [{ op: 'matches', value: '^[0-9a-f]{64}$' }],
+    },
+    {
+      id: 'd2_sig_bad',
+      helper: 'local',
+      fn: 'hmacSha256Hex',
+      args: [{ $input: 'wrongKey' }, { $input: 'payloadJson' }],
+      fields: [{ op: 'matches', value: '^[0-9a-f]{64}$' }],
+    },
+    {
+      id: 'd2_valid_header',
+      helper: 'local',
+      fn: 'edgeHeader',
+      args: [{ $input: 'payloadJson' }, { $result: 'd2_sig_valid' }],
+      fields: [{ op: 'nonEmpty' }],
+    },
+    {
+      id: 'd2_bad_header',
+      helper: 'local',
+      fn: 'edgeHeader',
+      args: [{ $input: 'payloadJson' }, { $result: 'd2_sig_bad' }],
+      fields: [{ op: 'nonEmpty' }],
+    },
+    {
+      id: 'd2_unsigned_header',
+      helper: 'local',
+      fn: 'edgeHeader',
+      args: [{ $input: 'payloadJson' }],
+      fields: [{ op: 'nonEmpty' }],
+    },
+    {
+      id: 'd2_valid_edge',
+      helper: 'geoFallbacks',
+      fn: 'readEdgeGeoHeaders',
+      args: [{ 'x-intel-edge-geo': { $result: 'd2_valid_header' } }, { $result: 'd2_verifier' }],
+      fields: [
+        { op: 'true', path: 'trusted' },
+        { op: 'eq', path: 'source', value: 'cloudflare' },
+        { op: 'eq', path: 'city', value: 'Austin' },
+        { op: 'eq', path: 'countryCode', value: 'US' },
+        { op: 'eq', path: 'asn', value: 'AS15169' },
+        { op: 'eq', path: 'latitude', value: 30.2672 },
+      ],
+    },
+    {
+      id: 'd2_valid_edge_guard',
+      helper: 'local',
+      fn: 'forbiddenFields',
+      args: [{ $result: 'd2_valid_edge' }],
+      fields: [{ op: 'eq', path: 'count', value: 0 }],
+    },
+    {
+      id: 'd2_hint_edge',
+      helper: 'geoFallbacks',
+      fn: 'readEdgeGeoHeaders',
+      args: [{ 'x-intel-edge-geo': { $result: 'd2_unsigned_header' } }, { $result: 'd2_verifier' }],
+      fields: [
+        { op: 'false', path: 'trusted' },
+        { op: 'eq', path: 'source', value: 'hint' },
+        { op: 'eq', path: 'city', value: 'Austin' },
+        { op: 'eq', path: 'countryCode', value: 'US' },
+        { op: 'eq', path: 'asn', value: 'AS15169' },
+      ],
+    },
+    {
+      id: 'd2_bad_edge',
+      helper: 'geoFallbacks',
+      fn: 'readEdgeGeoHeaders',
+      args: [{ 'x-intel-edge-geo': { $result: 'd2_bad_header' } }, { $result: 'd2_verifier' }],
+      fields: [
+        { op: 'false', path: 'trusted' },
+        { op: 'eq', path: 'source', value: 'unverified' },
+        { op: 'eq', path: 'city', value: '' },
+        { op: 'eq', path: 'country', value: '' },
+        { op: 'eq', path: 'countryCode', value: '' },
+        { op: 'eq', path: 'asn', value: '' },
+        { op: 'null', path: 'latitude' },
+        { op: 'null', path: 'longitude' },
+        { op: 'null', path: 'netFlags' },
+        { op: 'false', path: 'isTorNetwork' },
+      ],
+    },
+    {
+      id: 'd2_merge_valid',
+      helper: 'geoFallbacks',
+      fn: 'mergeLocationWithEdge',
+      args: [{ $input: 'baseLocation' }, { $result: 'd2_valid_edge' }],
+      fields: [
+        { op: 'eq', path: 'city', value: 'Austin' },
+        { op: 'eq', path: 'asn', value: 'AS15169' },
+        { op: 'eq', path: 'latitude', value: 30.2672 },
+        { op: 'eq', path: 'locationSource', value: 'edge' },
+      ],
+    },
+    {
+      id: 'd2_merge_hint',
+      helper: 'geoFallbacks',
+      fn: 'mergeLocationWithEdge',
+      args: [{ $input: 'baseLocation' }, { $result: 'd2_hint_edge' }],
+      fields: [
+        { op: 'eq', path: 'city', value: 'Unknown' },
+        { op: 'eq', path: 'asn', value: '' },
+        { op: 'null', path: 'latitude' },
+        { op: 'eq', path: 'locationSource', value: 'provider' },
+      ],
+    },
+    {
+      id: 'd2_merge_bad',
+      helper: 'geoFallbacks',
+      fn: 'mergeLocationWithEdge',
+      args: [{ $input: 'baseLocation' }, { $result: 'd2_bad_edge' }],
+      fields: [
+        { op: 'eq', path: 'city', value: 'Unknown' },
+        { op: 'eq', path: 'asn', value: '' },
+        { op: 'null', path: 'latitude' },
+        { op: 'eq', path: 'locationSource', value: 'provider' },
+      ],
+    },
+    {
+      // No score/verdict/identity delta: untrusted hint and blanked bad MAC merge identically.
+      id: 'd2_no_delta',
+      helper: 'local',
+      fn: 'deepEqual',
+      args: [{ $result: 'd2_merge_hint' }, { $result: 'd2_merge_bad' }],
+      fields: [{ op: 'true', path: 'equal' }],
+    },
+    {
+      // The gate is not inert: only the MAC-verified edge may move the merged location.
+      id: 'd2_gate_delta',
+      helper: 'local',
+      fn: 'deepEqual',
+      args: [{ $result: 'd2_merge_valid' }, { $result: 'd2_merge_hint' }],
+      fields: [{ op: 'false', path: 'equal' }],
+    },
+    {
+      id: 'd2_merge_guard',
+      helper: 'local',
+      fn: 'forbiddenFields',
+      args: [{ $result: 'd2_merge_valid' }],
+      fields: [{ op: 'eq', path: 'count', value: 0 }],
+    },
+  ],
+});
+
 async function run(): Promise<void> {
   const fixture = await loadFixture();
   const problems = validateFixture(fixture);
@@ -562,6 +812,10 @@ async function run(): Promise<void> {
   for (const testCase of fixture.cases) {
     await runCase(testCase);
   }
+
+  // Embedded group: same runner/assertion engine, frozen fixture untouched.
+  section('D2 — SIGNED EDGE-GEO MAC INTEGRITY (embedded regression group)');
+  await runCase(D2_CASE);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -586,6 +840,6 @@ try {
     console.log('RESULT: FAIL — all-fixes regression harness detected failures');
     process.exitCode = 1;
   } else {
-    console.log(`RESULT: PASS — all ${EXPECTED_SCENARIOS.length} remaining benchmark defect scenarios green`);
+    console.log(`RESULT: PASS — all ${EXPECTED_SCENARIOS.length} frozen scenarios plus the embedded D2 edge-geo group green`);
   }
 }
