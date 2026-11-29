@@ -6421,7 +6421,7 @@ function extractEdgeGeo(req: express.Request): EdgeGeoHeaders {
  * `x-intel-edge-geo` header. JA3 / JA4T and raw TCP-SYN OS fingerprints are deliberately
  * "Unavailable" without Cloudflare Bot Management — we never fabricate them.
  */
-function readEdgeTransport(req: express.Request): {
+function readEdgeTransport(req: express.Request, edgeTrusted: boolean): {
   tlsVersion: string;
   tlsCipher: string;
   clientTcpRtt: number | null;
@@ -6438,6 +6438,12 @@ function readEdgeTransport(req: express.Request): {
     httpProtocol: '',
     colo: '',
   };
+  // The sealed header is the only authority for transport telemetry. On a direct-to-origin
+  // or unsigned path a client controls the raw JSON, so never parse those fields: they are
+  // labelled evidence and must carry the same MAC trust as the geo fields.
+  if (!edgeTrusted) {
+    return { ...unavailable, ja3: 'Unavailable', ja4t: 'Unavailable', os_mismatch: 'Unavailable' };
+  }
   try {
     const raw = req.headers['x-intel-edge-geo'];
     if (typeof raw === 'string' && raw) {
@@ -9802,7 +9808,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         note: 'Replay share over the in-process abuse ledger; diagnostic only, never a verdict input',
       },
     };
-    const edgeTransportForTrust = readEdgeTransport(req);
+    const edgeTransportForTrust = readEdgeTransport(req, edgeTrusted);
     const networkFingerprintShadow = {
       // A Worker cannot observe raw wire order and Cloudflare rewrites headers, so an exact
       // JA4H is never asserted. Keep only the honestly computable, distinctly-labelled value.
@@ -11952,7 +11958,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       rarityReport.sampleSize,
       0.05
     );
-    const edgeTransport = readEdgeTransport(req);
+    const edgeTransport = readEdgeTransport(req, edgeTrusted);
     // Additive shadow mirrors — verbatim pass-through only. None of these values are read back
     // into the 0-10 headline, the 0-100 graded ledger, the verdict tier, isBot or auth.
     const shadowProxyDetails =

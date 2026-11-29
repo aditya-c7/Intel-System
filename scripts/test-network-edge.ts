@@ -690,6 +690,24 @@ check(
 );
 
 /* -------------------------------------------------------------------------- */
+/* P2 — transport telemetry uses the same MAC trust as geo fields              */
+/* -------------------------------------------------------------------------- */
+
+const serverSource = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+check(
+  'readEdgeTransport requires the edge-trust flag instead of parsing raw headers',
+  serverSource.includes('function readEdgeTransport(req: express.Request, edgeTrusted: boolean)') &&
+    /if \(!edgeTrusted\) \{[\s\S]{0,240}return \{ \.\.\.unavailable, ja3/.test(serverSource),
+  'readEdgeTransport(req, edgeTrusted) with an untrusted early return'
+);
+check(
+  'both readEdgeTransport call sites pass the MAC-derived edgeTrusted flag',
+  (serverSource.match(/readEdgeTransport\(req, edgeTrusted\)/g) || []).length === 2 &&
+    !serverSource.includes('readEdgeTransport(req)'),
+  `${(serverSource.match(/readEdgeTransport\(req, edgeTrusted\)/g) || []).length} gated call sites`
+);
+
+/* -------------------------------------------------------------------------- */
 
 console.log(`\nRESULT: ${passed} passed, ${failures.length} failed`);
 if (failures.length > 0) {

@@ -21932,7 +21932,7 @@ function extractEdgeGeo(req) {
   }
   return readEdgeGeoHeaders(headers);
 }
-function readEdgeTransport(req) {
+function readEdgeTransport(req, edgeTrusted) {
   const unavailable = {
     tlsVersion: "",
     tlsCipher: "",
@@ -21940,6 +21940,9 @@ function readEdgeTransport(req) {
     httpProtocol: "",
     colo: ""
   };
+  if (!edgeTrusted) {
+    return { ...unavailable, ja3: "Unavailable", ja4t: "Unavailable", os_mismatch: "Unavailable" };
+  }
   try {
     const raw = req.headers["x-intel-edge-geo"];
     if (typeof raw === "string" && raw) {
@@ -23621,7 +23624,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         note: "Replay share over the in-process abuse ledger; diagnostic only, never a verdict input"
       }
     };
-    const edgeTransportForTrust = readEdgeTransport(req);
+    const edgeTransportForTrust = readEdgeTransport(req, edgeTrusted);
     const networkFingerprintShadow = {
       // A Worker cannot observe raw wire order and Cloudflare rewrites headers, so an exact
       // JA4H is never asserted. Keep only the honestly computable, distinctly-labelled value.
@@ -24911,7 +24914,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       rarityReport.sampleSize,
       0.05
     );
-    const edgeTransport = readEdgeTransport(req);
+    const edgeTransport = readEdgeTransport(req, edgeTrusted);
     const shadowProxyDetails = securitySignals.proxy_details ?? null;
     const shadowVpnMethods = securitySignals.vpnMethods ?? null;
     const networkTruthShadow = diagnostics ? buildNetworkTruthShadow({
