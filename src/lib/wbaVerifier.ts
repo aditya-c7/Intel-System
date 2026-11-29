@@ -195,7 +195,7 @@ const WELL_KNOWN_SUFFIX = '/.well-known/http-message-signatures-directory';
  * original semantics; the RADAR snapshot is merged after them (see `WBA_TRUSTED_SIGNERS`).
  * Host matching is exact (plus explicitly listed first-party suffixes) — never a cloud ASN.
  */
-const WBA_PINNED_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
+export const WBA_PINNED_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
   {
     agentId: 'manus_bot',
     operator: 'Manus',
@@ -316,21 +316,56 @@ function signersConflict(a: WbaTrustedSigner, b: WbaTrustedSigner): boolean {
   return b.directoryHosts.some((host) => hosts.has(host.toLowerCase()));
 }
 
-/** Merge extra anchors AFTER the pinned ones, dedupe by canonical URI + hosts. Pinned wins. */
+/**
+ * Merge extra anchors AFTER the pinned ones, dedupe by canonical URI + hosts. Pinned wins.
+ *
+ * Indexed so module startup stays O(n): a linear findIndex with URL parsing per comparison
+ * was O(n²) and exceeded the Workers startup CPU budget once the Radar table had hundreds of
+ * entries. The indexes below preserve the original semantics exactly — the lowest merged
+ * index that conflicts wins, and a pinned candidate replaces an unpinned one (with a rebuild,
+ * since the replacement owns different keys).
+ */
 function mergeTrustedSigners(
   base: readonly WbaTrustedSigner[],
   extra: readonly WbaTrustedSigner[],
 ): readonly WbaTrustedSigner[] {
   const merged: WbaTrustedSigner[] = [];
+  const uriIndex = new Map<string, number>();
+  const hostIndex = new Map<string, number>();
+
+  const keysFor = (signer: WbaTrustedSigner): { uri: string | null; hosts: string[] } => ({
+    uri: canonicalizeAgentUri(signer.canonicalAgentUri),
+    hosts: [...new Set((signer.directoryHosts ?? []).map((host) => host.toLowerCase()))],
+  });
+
+  const reindex = (): void => {
+    uriIndex.clear();
+    hostIndex.clear();
+    for (let i = 0; i < merged.length; i += 1) {
+      const { uri, hosts } = keysFor(merged[i]);
+      if (uri !== null && !uriIndex.has(uri)) uriIndex.set(uri, i);
+      for (const host of hosts) if (!hostIndex.has(host)) hostIndex.set(host, i);
+    }
+  };
+
   for (const candidate of [...base, ...extra]) {
     if (!candidate) continue;
-    const index = merged.findIndex((existing) => signersConflict(existing, candidate));
+    const { uri, hosts } = keysFor(candidate);
+    let index = -1;
+    const consider = (found: number | undefined): void => {
+      if (found !== undefined && (index < 0 || found < index)) index = found;
+    };
+    if (uri !== null) consider(uriIndex.get(uri));
+    for (const host of hosts) consider(hostIndex.get(host));
+
     if (index < 0) {
-      merged.push(candidate);
-      continue;
+      index = merged.push(candidate) - 1;
+      if (uri !== null && !uriIndex.has(uri)) uriIndex.set(uri, index);
+      for (const host of hosts) if (!hostIndex.has(host)) hostIndex.set(host, index);
+    } else if (isPinnedSigner(candidate) && !isPinnedSigner(merged[index])) {
+      merged[index] = candidate;
+      reindex();
     }
-    const existing = merged[index];
-    if (isPinnedSigner(candidate) && !isPinnedSigner(existing)) merged[index] = candidate;
     // Otherwise the earlier (pinned, or first-declared) entry wins.
   }
   return merged;

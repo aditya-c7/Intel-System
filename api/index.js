@@ -15380,24 +15380,40 @@ function agentPathKind(canonicalUri) {
 function signerScope(signer) {
   return signer.trustScope ?? (signer.canonicalAgentUri ? "exact_uri" : "domain_well_known");
 }
-function signersConflict(a, b) {
-  const au = canonicalizeAgentUri(a.canonicalAgentUri);
-  const bu = canonicalizeAgentUri(b.canonicalAgentUri);
-  if (au !== null && bu !== null && au === bu) return true;
-  const hosts = new Set(a.directoryHosts.map((host) => host.toLowerCase()));
-  return b.directoryHosts.some((host) => hosts.has(host.toLowerCase()));
-}
 function mergeTrustedSigners(base, extra) {
   const merged = [];
+  const uriIndex = /* @__PURE__ */ new Map();
+  const hostIndex = /* @__PURE__ */ new Map();
+  const keysFor = (signer) => ({
+    uri: canonicalizeAgentUri(signer.canonicalAgentUri),
+    hosts: [...new Set((signer.directoryHosts ?? []).map((host) => host.toLowerCase()))]
+  });
+  const reindex = () => {
+    uriIndex.clear();
+    hostIndex.clear();
+    for (let i = 0; i < merged.length; i += 1) {
+      const { uri, hosts } = keysFor(merged[i]);
+      if (uri !== null && !uriIndex.has(uri)) uriIndex.set(uri, i);
+      for (const host of hosts) if (!hostIndex.has(host)) hostIndex.set(host, i);
+    }
+  };
   for (const candidate of [...base, ...extra]) {
     if (!candidate) continue;
-    const index = merged.findIndex((existing2) => signersConflict(existing2, candidate));
+    const { uri, hosts } = keysFor(candidate);
+    let index = -1;
+    const consider = (found) => {
+      if (found !== void 0 && (index < 0 || found < index)) index = found;
+    };
+    if (uri !== null) consider(uriIndex.get(uri));
+    for (const host of hosts) consider(hostIndex.get(host));
     if (index < 0) {
-      merged.push(candidate);
-      continue;
+      index = merged.push(candidate) - 1;
+      if (uri !== null && !uriIndex.has(uri)) uriIndex.set(uri, index);
+      for (const host of hosts) if (!hostIndex.has(host)) hostIndex.set(host, index);
+    } else if (isPinnedSigner(candidate) && !isPinnedSigner(merged[index])) {
+      merged[index] = candidate;
+      reindex();
     }
-    const existing = merged[index];
-    if (isPinnedSigner(candidate) && !isPinnedSigner(existing)) merged[index] = candidate;
   }
   return merged;
 }

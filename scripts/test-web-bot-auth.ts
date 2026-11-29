@@ -15,7 +15,12 @@ import { fileURLToPath } from 'node:url';
 
 import { composeBotVerdict, type BotVerdictInput } from '../src/server/agents/botVerifier';
 import { RADAR_WBA_SIGNERS } from '../src/lib/radarWbaSigners';
-import { verifyWebBotAuth } from '../src/lib/wbaVerifier';
+import {
+  verifyWebBotAuth,
+  WBA_PINNED_TRUSTED_SIGNERS,
+  WBA_TRUSTED_SIGNERS,
+  type WbaTrustedSigner,
+} from '../src/lib/wbaVerifier';
 import {
   buildSignatureBase,
   directoryUrlFor,
@@ -911,6 +916,47 @@ async function run(): Promise<void> {
     const source = readFileSync(new URL('../src/lib/webBotAuth.ts', import.meta.url), 'utf8');
     assert.ok(source.includes('const fetcher = opts.fetch;'));
     assert.ok(!source.includes('opts.fetch ?? (globalThis'));
+  });
+
+  await check('J7', 'indexed signer merge is byte-for-byte equivalent to the old O(n^2) merge', () => {
+    // Reference implementation: the exact pre-optimization algorithm, kept here as an oracle.
+    const canonical = (raw: string | null | undefined): string | null => {
+      if (!raw) return null;
+      try {
+        const url = new URL(raw.trim());
+        if (url.protocol.toLowerCase() !== 'https:') return null;
+        if (url.username || url.password || url.hash) return null;
+        url.hostname = url.hostname.toLowerCase();
+        if (url.port === '443') url.port = '';
+        let p = url.pathname.replace(/\/+$/, '');
+        if (!p) p = '/';
+        url.pathname = p;
+        return url.toString();
+      } catch {
+        return null;
+      }
+    };
+    const pinned = (s: WbaTrustedSigner): boolean =>
+      s.requirePinnedKey === true || (s.pinnedKeyIds?.length ?? 0) > 0 || (s.pinnedKeyX?.length ?? 0) > 0;
+    const conflict = (a: WbaTrustedSigner, b: WbaTrustedSigner): boolean => {
+      const au = canonical(a.canonicalAgentUri);
+      const bu = canonical(b.canonicalAgentUri);
+      if (au !== null && bu !== null && au === bu) return true;
+      const hosts = new Set(a.directoryHosts.map((h) => h.toLowerCase()));
+      return b.directoryHosts.some((h) => hosts.has(h.toLowerCase()));
+    };
+    const expected: WbaTrustedSigner[] = [];
+    for (const candidate of [...WBA_PINNED_TRUSTED_SIGNERS, ...RADAR_WBA_SIGNERS]) {
+      const index = expected.findIndex((existing) => conflict(existing, candidate as WbaTrustedSigner));
+      if (index < 0) expected.push(candidate as WbaTrustedSigner);
+      else if (pinned(candidate as WbaTrustedSigner) && !pinned(expected[index])) {
+        expected[index] = candidate as WbaTrustedSigner;
+      }
+    }
+    assert.deepEqual(WBA_TRUSTED_SIGNERS, expected);
+    const source = readFileSync(new URL('../src/lib/wbaVerifier.ts', import.meta.url), 'utf8');
+    const body = source.slice(source.indexOf('function mergeTrustedSigners'), source.indexOf('/** All trusted anchors'));
+    assert.ok(!body.includes('findIndex'), 'signer merge must stay O(n) at module startup');
   });
 }
 
