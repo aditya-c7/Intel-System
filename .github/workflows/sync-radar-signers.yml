@@ -5,9 +5,10 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
-# Read-only by design: this job never commits, pushes, or deploys. If the
-# generated signers module drifts, the job fails and the refreshed copy is
-# uploaded as an artifact for a maintainer to review and commit manually.
+# Read-only by design: this job never commits, pushes, or deploys. Radar's
+# catalogue changes daily, so ordinary drift is ADVISORY, not a job failure:
+# the refreshed module is uploaded as an artifact and summarised for manual
+# review. A refresh error (bad token, unreachable API, etc.) still fails the job.
 permissions:
   contents: read
 
@@ -45,28 +46,55 @@ jobs:
             echo 'The committed `src/lib/radarWbaSigners.ts` was left untouched.'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Drift check (expected clean)
+      - name: Detect drift (advisory)
         id: drift
-        run: git diff --exit-code src/lib/radarWbaSigners.ts
+        # `git diff --exit-code` made every scheduled run red: the Radar catalogue changes
+        # daily, and even an identical signer set rewrites the generated-at timestamp.
+        # An update is a signal for a human, not a broken build. Generation failures still
+        # fail the job on their own, so only the "file changed" outcome is downgraded.
+        run: |
+          if git diff --quiet -- src/lib/radarWbaSigners.ts; then
+            echo "drifted=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "drifted=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Write drift summary
-        if: failure() && steps.drift.outcome == 'failure'
+        if: steps.drift.outputs.drifted == 'true'
         run: |
+          # The snapshot is emitted as a single JSON.parse string (~600 KB on one line), so
+          # a full diff is ~1.2 MB and exceeds GITHUB_STEP_SUMMARY's 1024 KB cap. Summarise
+          # with --stat and a hard-capped excerpt; the complete refreshed file is the artifact.
+          git diff -- src/lib/radarWbaSigners.ts > "$RUNNER_TEMP/radar-drift.diff"
           {
-            echo '## Radar WBA signers drift detected'
+            echo '## Radar WBA signers drift detected (advisory)'
             echo
             echo '`node scripts/build-radar-signers.mjs` changed `src/lib/radarWbaSigners.ts`.'
             echo 'This workflow is read-only: nothing was committed, pushed, or deployed.'
             echo 'Download the `radarWbaSigners.refreshed.ts` artifact, review it, and commit it manually.'
             echo
-            echo '### Diff'
+            echo '### Diff stat'
+            echo '```'
+            git diff --stat -- src/lib/radarWbaSigners.ts
+            echo '```'
+            echo
+            echo '### Diff excerpt (first 16 KB; full file in the artifact)'
             echo '```diff'
-            git diff -- src/lib/radarWbaSigners.ts
+            head -c 16384 "$RUNNER_TEMP/radar-drift.diff"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Write no-drift summary
+        if: steps.drift.outputs.drifted == 'false'
+        run: |
+          {
+            echo '## Radar WBA signers: no drift'
+            echo
+            echo 'The refreshed `src/lib/radarWbaSigners.ts` matches the committed snapshot.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload refreshed signers file
-        if: failure() && steps.drift.outcome == 'failure'
+        if: steps.drift.outputs.drifted == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: radarWbaSigners.refreshed.ts
