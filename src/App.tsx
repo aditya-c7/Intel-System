@@ -1183,8 +1183,11 @@ export default function App() {
   // stale aiAgent fallback — a verdict, once present, is authoritative for the name.
   const exactBotName = serverSaysNoBot
     ? null
-    : initialVerdict?.name ?? data?.bot_info?.name ?? null;
-  const automationDisplayLabel = resolveAutomationLabel(displayBotType);
+    : data ? canonical.bot_info?.name ?? data.bot_info?.name ?? null : initialVerdict?.name ?? null;
+  const automationDisplayLabel = data?.bot_info?.identity === 'unknown' &&
+    data.bot_info.name === 'OpenAI-associated automation (Unverified)'
+    ? data.bot_info.name
+    : resolveAutomationLabel(displayBotType);
 
   // Quarantine gate: server-authoritative tampering AND explicit spoof evidence. Stealth /
   // bot signals are deliberately excluded — they do not prove the JS getters were patched.
@@ -1943,7 +1946,7 @@ export default function App() {
     canonicalAutomation.operator_verification_method !== 'none' &&
     canonicalAutomation.named_operator
       ? canonicalAutomation.named_operator
-      : initialVerdict?.provider ?? 'unknown';
+      : data?.bot_info?.provider ?? (data ? 'unknown' : initialVerdict?.provider ?? 'unknown');
   const showAttributionBanner = Boolean(
     (data || initialVerdict) &&
       (torExitDetected || torBrowserClient || automationBannerLabel || bannerVerdictName)

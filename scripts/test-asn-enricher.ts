@@ -10,6 +10,8 @@
 import {
   cleanCymruAsName,
   enrichNetwork,
+  formatAllocationIsp,
+  registeredOpenAiAllocation,
   registryEntryForAsn,
   registryEntryForIp,
   resolveAsnOrganization,
@@ -105,6 +107,17 @@ async function main(): Promise<void> {
       'Bharti Airtel Ltd., Telemedia Services',
     cleanCymruAsName('Bharti Airtel Ltd., Telemedia Services'),
   );
+
+  // Observed egress values are regression fixtures only. Ownership comes from the snapshot.
+  const checkedAt = Date.parse('2026-12-03T00:00:00Z');
+  const allocation = registeredOpenAiAllocation('2a13:9500:1e4:13b3::1d2:d2', checkedAt);
+  check('RIPE names OpenAI for the IPv6 sample', allocation?.prefix === '2a13:9500:1e4::/48');
+  check('IRR owner is displayed independently of route owner',
+    formatAllocationIsp(allocation, 'Cloudflare, Inc.', 'AS13335') === 'OpenAI via Cloudflare (AS13335)');
+  check('IPv6 address outside the exact allocation is excluded', registeredOpenAiAllocation('2a13:9500:1e5::1', checkedAt) === null);
+  check('ambiguous observed IPv4 is excluded', registeredOpenAiAllocation('90.96.190.145', checkedAt) === null);
+  check('ordinary Cloudflare IPv4 is excluded', registeredOpenAiAllocation('1.1.1.1', checkedAt) === null);
+  check('expired ownership evidence is dropped', registeredOpenAiAllocation('2a13:9500:1e4::1', Number.MAX_SAFE_INTEGER) === null);
 
   /* Subnet bucketing (unchanged behaviour) ---------------------------------- */
   check('subnetOf IPv4 /24', subnetOf('49.44.63.9') === '49.44.63/24', subnetOf('49.44.63.9'));

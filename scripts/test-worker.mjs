@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const state = await mkdtemp(join(tmpdir(), 'intel-worker-'));
@@ -27,10 +28,8 @@ async function start() {
     stdio: ['ignore', 'pipe', 'pipe'],
   };
   if (process.platform === 'win32') {
-    // Windows needs a shell to launch npx.cmd. Pass the whole command as one
-    // string (no separate args) so Node does not emit DEP0190, which warns
-    // when args are combined with shell:true. Linux keeps the plain spawn.
-    child = spawn(['npx.cmd', ...args].join(' '), { ...options, shell: true });
+    const npx = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js');
+    child = spawn(process.execPath, [npx, ...args], { ...options, detached: false, windowsHide: true });
   } else {
     child = spawn('npx', args, options);
   }
@@ -171,6 +170,48 @@ try {
   assert.equal(created.status, 200);
   const identity = await created.json();
   assert.match(identity.visitorId, /^vid_/);
+  // Workerd accepts an explicit connecting address for this local fixture. The cookie is
+  // minted with the local-only secret to exercise the production continuation path.
+  const agentIp = '2a13:9500:1e4:13b3::1d2:d2';
+  const agentUa = 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/142.0';
+  const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
+  const now = Date.now();
+  const attested = Buffer.from(JSON.stringify({
+    op: 'OpenAI', agentId: 'openai_agent', signer: 'chatgpt.com', keyId: 'local-test-key',
+    host: new URL(base).host, uaHash: hash(agentUa), ipHash: hash(agentIp),
+    checkedAtMs: now, exp: now + 60_000,
+  })).toString('base64url');
+  const mac = createHmac('sha256', secret).update('intel:wba-page:v1:' + attested).digest('base64url');
+  const identifyAgent = (id, extra = {}, ip = agentIp) => request('/api/visitor/identify', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', 'User-Agent': agentUa, 'CF-Connecting-IP': ip,
+      ...extra,
+    },
+    body: JSON.stringify({ pageLoadId: id }),
+  });
+  const signedFollowup = await identifyAgent('attestation-valid', { Cookie: 'intel_wba=' + attested + '.' + mac });
+  assert.equal(signedFollowup.status, 200);
+  const carried = await signedFollowup.json();
+  assert.equal(carried.bot_info?.name, 'ChatGPT Cloud Browser — OpenAI');
+  assert.equal(carried.bot_info?.identity, 'signed');
+  assert.equal(carried.envelope?.server_verified?.agent_proof_method, 'page_attestation');
+  assert.equal(carried.envelope?.automation?.signerHost, 'chatgpt.com');
+  assert.equal(carried.envelope?.automation?.signatureCheckedAtMs, now);
+  const unsignedFollowup = await identifyAgent('cloud-network-only');
+  const associated = await unsignedFollowup.json();
+  assert.equal(associated.envelope?.network?.rdap_netblock_org, 'OpenAI');
+  assert.equal(associated.bot_info?.name, 'OpenAI-associated automation (Unverified)');
+  assert.equal(associated.bot_info?.identity, 'unknown');
+  const invalidFollowup = await identifyAgent('attestation-blocked', {
+    Cookie: 'intel_wba=' + attested + '.' + mac, 'Signature-Agent': '"https://chatgpt.com"',
+  });
+  const invalid = await invalidFollowup.json();
+  assert.equal(invalid.envelope?.automation?.signatureStatus, 'invalid');
+  assert.equal(invalid.envelope?.automation?.verifiedAgentId, null);
+  const changeIp = await identifyAgent('attestation-unbound', { Cookie: 'intel_wba=' + attested + '.' + mac }, '1.1.1.1');
+  assert.equal((await changeIp.json()).envelope?.automation?.verifiedAgentId, null);
+
   const forbidden = await request(`/api/visitor/history/${identity.visitorId}`);
   assert.equal(forbidden.status, 403);
   await forbidden.text();

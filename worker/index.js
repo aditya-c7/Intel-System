@@ -3,7 +3,14 @@ import { handleAsNodeRequest } from 'cloudflare:node';
 import { DurableObject } from 'cloudflare:workers';
 import app, { initializeDatabaseSchema, withDatabase } from '../server.ts';
 import { findAgentByUa, displayFor, PILLS, AGENT_BY_ID } from '../src/lib/agentRegistry.ts';
-import { verifyWebBotAuth, WBA_TRUSTED_SIGNERS } from '../src/lib/wbaVerifier.ts';
+import {
+  CHATGPT_CLOUD_BROWSER_ID,
+  CHATGPT_CLOUD_BROWSER_NAME,
+  verifyWebBotAuth,
+  WBA_PAGE_ATTESTATION_CONTEXT,
+  WBA_PAGE_ATTESTATION_TTL_MS,
+  WBA_TRUSTED_SIGNERS,
+} from '../src/lib/wbaVerifier.ts';
 // Additive, flag-gated diagnostics ONLY. These two imports are pure helpers: the signature
 // parser never fetches a key and the feed helper is a UA prefilter, never a verdict.
 import { parseSignatureHeaders } from '../src/lib/webBotAuth.ts';
@@ -117,6 +124,7 @@ const UNTRUSTED_FORWARD_HEADERS = [
   JA4H_HEADER,
   'x-intel-original-ua',
   'x-intel-original-authority',
+  'x-intel-original-url',
   'x-intel-original-signature-agent',
   'x-intel-original-signature-input',
   'x-intel-original-signature',
@@ -857,9 +865,12 @@ async function forwardApiRequest(request, env) {
   // encoded before forwarding, mirroring x-intel-original-ua above. A client-supplied
   // x-intel-original-* header is deleted first, so it can never spoof these. The genuine
   // Signature / Signature-Agent / Signature-Input headers are deliberately left in place.
-  const originalAuthority = request.headers.get('host') || new URL(request.url).host;
+  const originalAuthority = new URL(request.url).host;
   if (originalAuthority) {
     headers.set('x-intel-original-authority', encodeURIComponent(originalAuthority));
+  }
+  if (request.headers.has('signature-input')) {
+    headers.set('x-intel-original-url', encodeURIComponent(request.url));
   }
   const wbaHeaderPairs = [
     ['x-intel-original-signature-agent', 'signature-agent'],
@@ -971,7 +982,13 @@ function apiResponse(response, env, request) {
  */
 async function apiResponseWithVerdict(response, env, request, verdict) {
   const result = apiResponse(response, env, request);
-  for (const [name, value] of Object.entries(botVerdictHeaders(verdict))) {
+  const serverIdentity = result.headers.get('X-Intel-Bot-Identity');
+  const finalVerdict = serverIdentity ? {
+    name: result.headers.get('X-Intel-Bot-Verdict'),
+    botType: result.headers.get('X-Intel-Bot-Agent'),
+    identity: serverIdentity,
+  } : verdict;
+  for (const [name, value] of Object.entries(botVerdictHeaders(finalVerdict))) {
     result.headers.set(name, value);
   }
   result.headers.set(JA4H_HEADER, await buildJa4hHeader(request));
@@ -1057,13 +1074,15 @@ async function verifyVisitorToken(visitorId, token, env) {
  */
 async function buildWbaCookie(request, verdict, env) {
   const secret = env.VISITOR_HMAC_SECRET;
-  if (verdict.signatureStatus !== 'verified' || typeof secret !== 'string' || secret.length < 32) {
+  if (request.method !== 'GET' || !verdict.signedAgent || !verdict.signerHost ||
+      typeof secret !== 'string' || secret.length < 32) {
     return null;
   }
   try {
-    const host = request.headers.get('host') || new URL(request.url).host;
+    const host = new URL(request.url).host;
     const ua = request.headers.get('user-agent') || '';
-    const ip = request.headers.get('cf-connecting-ip') || '';
+    const ip = publicClientIp(request.headers.get('cf-connecting-ip'));
+    if (!ip) return null;
     const [uaDigest, ipDigest] = await Promise.all([sha256Hex(ua), sha256Hex(ip)]);
     const payload = {
       op: verdict.verifiedOperator || '',
@@ -1071,11 +1090,14 @@ async function buildWbaCookie(request, verdict, env) {
       host,
       uaHash: uaDigest.slice(0, 16),
       ipHash: ipDigest.slice(0, 16),
-      exp: Date.now() + 60_000,
+      signer: verdict.signerHost,
+      keyId: verdict.keyId,
+      checkedAtMs: verdict.checkedAtMs,
+      exp: verdict.checkedAtMs + WBA_PAGE_ATTESTATION_TTL_MS,
     };
     const part = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
-    const signature = await hmacSha256Base64Url(secret, part);
-    return `intel_wba=${part}.${signature}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=60`;
+    const signature = await hmacSha256Base64Url(secret, WBA_PAGE_ATTESTATION_CONTEXT + part);
+    return `intel_wba=${part}.${signature}; HttpOnly; Secure; SameSite=Lax; Path=/api/visitor/identify; Max-Age=60`;
   } catch (error) {
     console.error('intel_wba cookie generation failed:', error);
     return null;
@@ -1126,15 +1148,6 @@ function pillLabelFor(agent) {
   } catch {
     return '';
   }
-}
-
-/** RFC 9421 / Web Bot Auth header pair — the signal that an agent is genuinely signed. */
-function hasSignedAgentHeaders(request) {
-  return Boolean(
-    request.headers.get('signature-agent') &&
-      request.headers.get('signature-input') &&
-      request.headers.get('signature')
-  );
 }
 
 /**
@@ -1209,15 +1222,19 @@ async function computeEdgeVerdict(request) {
   const verifiedBot = Boolean(botManagement?.verifiedBot);
 
   // The cheap header pre-check keeps signature verification off the overwhelming majority of
-  // anonymous requests. Only requests presenting a full RFC 9421 signature triple are verified.
-  const hasSigned = hasSignedAgentHeaders(request);
+  // anonymous requests. Partial signature attempts also get a verification status.
+  const hasSigned = request.headers.has('signature-agent') ||
+    request.headers.has('signature-input') || request.headers.has('signature');
   let verification = { status: 'none' };
   if (hasSigned) {
     try {
-      const authority = request.headers.get('host') || new URL(request.url).host;
+      const url = new URL(request.url);
+      const authority = url.host;
       const result = await verifyWebBotAuth({
         headers: headersToRecord(request.headers),
         authority,
+        requestUrl: url,
+        requestMethod: request.method,
         trust: WBA_TRUSTED_SIGNERS,
       });
       verification = recordOf(result);
@@ -1280,7 +1297,9 @@ async function computeEdgeVerdict(request) {
     } catch {
       verifiedDisplay = null;
     }
-    name = verdictName(verifiedDisplay, verifiedInfo, identity, pillLabelFor(verifiedInfo));
+    name = verifiedAgentId === CHATGPT_CLOUD_BROWSER_ID
+      ? CHATGPT_CLOUD_BROWSER_NAME + ' \u2014 OpenAI'
+      : verdictName(verifiedDisplay, verifiedInfo, identity, pillLabelFor(verifiedInfo));
     provider = verifiedAgentDef?.provider || verifiedOperator || provider;
     botType = verifiedAgentId || botType;
   }
@@ -1296,6 +1315,9 @@ async function computeEdgeVerdict(request) {
     signedAgent,
     verifiedAgentId,
     verifiedOperator,
+    signerHost: verification.signerHost ?? null,
+    keyId: verification.keyId ?? null,
+    checkedAtMs: verification.checkedAtMs ?? null,
     signatureStatus,
     evidence,
   };
@@ -1324,12 +1346,13 @@ function edgeOsLabel(request) {
 }
 
 function botVerdictHeaders(verdict) {
+  const name = verdict.name?.replace(/\u2014/g, '-') || 'not_detected';
   return {
-    'X-Intel-Bot-Verdict': verdict.name || 'not_detected',
+    'X-Intel-Bot-Verdict': name,
     'X-Intel-Bot-Agent': verdict.botType || 'none',
     'X-Intel-Bot-Identity': verdict.identity || 'unknown',
     // Additive lower-case aliases derived from the SAME edge verdict — no new verdict logic.
-    'x-intel-bot-result': verdict.name || 'not_detected',
+    'x-intel-bot-result': name,
     'x-intel-bot-category': verdict.botType || 'none',
     'x-intel-bot-identity': verdict.identity || 'unknown',
   };

@@ -27,6 +27,27 @@ jobs:
           cache: npm
       - run: npm ci
 
+      - name: Validate first-party ChatGPT and RIPE evidence
+        run: node scripts/refresh-openai-evidence.mjs
+
+      - name: Upload first-party evidence for review when it changes
+        id: openai-drift
+        run: |
+          if ! git diff --quiet -- src/lib/chatgptCloudBrowserKeys.json src/server/network/openAiAllocations.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo 'First-party ChatGPT/RIPE snapshots changed. Review the openai-evidence artifact before committing.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save validated first-party evidence
+        if: steps.openai-drift.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: openai-evidence
+          path: |
+            src/lib/chatgptCloudBrowserKeys.json
+            src/server/network/openAiAllocations.json
+          if-no-files-found: error
+
       - name: Refresh signers from Cloudflare Radar
         if: env.HAS_CLOUDFLARE_TOKEN == 'true'
         env:

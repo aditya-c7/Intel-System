@@ -1,3 +1,5 @@
+import { parseCidr, parseIpAddress } from '../../lib/officialBotFeeds';
+import allocationSnapshot from './openAiAllocations.json';
 /**
  * Zero-cost 4-tier network / ASN enrichment.
  *
@@ -71,26 +73,45 @@ const REGISTRY = registryJson as unknown as AsnRegistryEntry[];
 const REGISTRY_BY_ASN = new Map<number, AsnRegistryEntry>();
 for (const entry of REGISTRY) REGISTRY_BY_ASN.set(entry.asn, entry);
 
-interface PrefixRange {
-  first: number;
-  last: number;
-  prefix: string;
-  prefixLength: number;
-  entry: AsnRegistryEntry;
+const REGISTRY_PREFIXES = REGISTRY.flatMap((entry) =>
+  (entry.sample_prefixes ?? []).flatMap((cidr) => {
+    const prefix = parseCidr(cidr, cidr.includes(':') ? 6 : 4);
+    return prefix ? [{ prefix, entry }] : [];
+  })
+).sort((a, b) => b.prefix.prefixLen - a.prefix.prefixLen);
+
+const REGISTERED_ALLOCATIONS = [
+  ...allocationSnapshot.prefixes.map((cidr) => ({ cidr, registered: true })),
+  ...allocationSnapshot.excludedPrefixes.map((cidr) => ({ cidr, registered: false })),
+].flatMap(({ cidr, registered }) => {
+  const prefix = parseCidr(cidr, cidr.includes(':') ? 6 : 4);
+  return prefix ? [{ ...prefix, registered }] : [];
+}).sort((a, b) => b.prefixLen - a.prefixLen || Number(a.registered) - Number(b.registered));
+
+const ALLOCATION_EXPIRY_MS = Date.parse(allocationSnapshot.validUntil);
+
+export function registeredOpenAiAllocation(ip: string, nowMs = Date.now()) {
+  if (nowMs >= ALLOCATION_EXPIRY_MS) return null;
+  const address = parseIpAddress(ip);
+  if (!address) return null;
+  const match = REGISTERED_ALLOCATIONS.find(({ version, mask, network }) =>
+    version === address.version && (address.value & mask) === network
+  );
+  return match?.registered ? {
+    org: 'OpenAI',
+    prefix: match.cidr,
+    source: "https://rdap.db.ripe.net/ip/" + match.cidr,
+  } : null;
 }
 
-/** IPv4 sample prefixes, sorted longest-prefix first so containment checks win correctly. */
-const REGISTRY_PREFIXES: PrefixRange[] = (() => {
-  const ranges: PrefixRange[] = [];
-  for (const entry of REGISTRY) {
-    for (const prefix of entry.sample_prefixes ?? []) {
-      const parsed = parseIpv4Prefix(prefix);
-      if (parsed) ranges.push({ ...parsed, prefix, entry });
-    }
-  }
-  ranges.sort((a, b) => b.prefixLength - a.prefixLength);
-  return ranges;
-})();
+export function formatAllocationIsp(
+  allocation: ReturnType<typeof registeredOpenAiAllocation>,
+  isp: string,
+  asn: string,
+): string {
+  if (!allocation) return isp;
+  return /^(?:AS)?13335$/i.test(asn) ? 'OpenAI via Cloudflare (AS13335)' : allocation.org;
+}
 
 function parseIpv4(text: string): number | null {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text.trim());
@@ -100,26 +121,6 @@ function parseIpv4(text: string): number | null {
   return (((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0);
 }
 
-function parseIpv4Prefix(prefix: string): { first: number; last: number; prefixLength: number } | null {
-  const [addressPart, lengthPart] = prefix.split('/');
-  const base = parseIpv4(addressPart ?? '');
-  const prefixLength = Number.parseInt(lengthPart ?? '', 10);
-  if (base === null || !Number.isInteger(prefixLength) || prefixLength < 0 || prefixLength > 32) return null;
-  const mask = prefixLength === 0 ? 0 : (0xFFFFFFFF << (32 - prefixLength)) >>> 0;
-  const first = (base & mask) >>> 0;
-  const last = (first | (mask ^ 0xFFFFFFFF)) >>> 0;
-  return { first, last, prefixLength };
-}
-
-function ipv4InRanges(ip: string): PrefixRange | null {
-  const value = parseIpv4(ip);
-  if (value === null) return null;
-  for (const range of REGISTRY_PREFIXES) {
-    if (value >= range.first && value <= range.last) return range;
-  }
-  return null;
-}
-
 /** Curated registry entry for an ASN number, or null. */
 export function registryEntryForAsn(asn: number | string | null | undefined): AsnRegistryEntry | null {
   const value = typeof asn === 'number' ? asn : Number.parseInt(String(asn ?? '').replace(/^\s*as/i, ''), 10);
@@ -127,10 +128,14 @@ export function registryEntryForAsn(asn: number | string | null | undefined): As
   return REGISTRY_BY_ASN.get(value) ?? null;
 }
 
-/** Longest-prefix registry match for an IPv4 address (IPv6 sample prefixes are not bundled). */
+/** Longest-prefix match for the connecting IP's address family. */
 export function registryEntryForIp(ip: string): { entry: AsnRegistryEntry; prefix: string } | null {
-  const match = ipv4InRanges(ip);
-  return match ? { entry: match.entry, prefix: match.prefix } : null;
+  const address = parseIpAddress(ip);
+  if (!address) return null;
+  const match = REGISTRY_PREFIXES.find(({ prefix }) =>
+    prefix.version === address.version && (address.value & prefix.mask) === prefix.network
+  );
+  return match ? { entry: match.entry, prefix: match.prefix.cidr } : null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -691,7 +696,7 @@ export async function enrichNetwork(
       return result;
     }
 
-    // Tier 2 — bundled registry: longest-prefix IPv4 match, then curated ASN match.
+    // Tier 2 — bundled registry: longest-prefix IP match, then curated ASN match.
     const prefixMatch = registryEntryForIp(ipClean);
     if (prefixMatch) {
       const result: EnrichedNetwork = {

@@ -261,7 +261,7 @@ function parseIpv6Address(input: string): bigint | null {
 }
 
 /** Parse a single CIDR string into a canonical, non-widened prefix. */
-function parseCidr(value: unknown, version: IpVersion): ParsedPrefix | null {
+export function parseCidr(value: unknown, version: IpVersion): ParsedPrefix | null {
   if (typeof value !== 'string') return null;
   const text = value.trim();
   if (text.length === 0) return null;
@@ -288,7 +288,7 @@ function parseCidr(value: unknown, version: IpVersion): ParsedPrefix | null {
 }
 
 /** Parse a bare IP address (never a CIDR, never a zone id) for matching. */
-function parseIpAddress(value: unknown): { version: IpVersion; value: bigint } | null {
+export function parseIpAddress(value: unknown): { version: IpVersion; value: bigint } | null {
   if (typeof value !== 'string') return null;
   const text = value.trim();
   if (text.length === 0 || text.length > 45) return null;

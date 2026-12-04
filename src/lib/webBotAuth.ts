@@ -30,6 +30,7 @@ export interface SignatureParams {
   keyid?: string;
   tag?: string;
   alg?: string;
+  nonce?: string;
 }
 
 export interface ParsedWebBotAuth {
@@ -137,6 +138,7 @@ export interface VerifyWebBotAuthOptions {
   rawAgent?: HeaderValue;
   /** Value of the `@authority` component (e.g. `api.example.com`). */
   authority?: string;
+  requestComponents?: Record<string, string | undefined>;
   nowMs?: number;
   fetch?: FetchLike;
   subtle?: SubtleLike;
@@ -150,6 +152,7 @@ export interface VerifyWebBotAuthOptions {
    * is performed; a keyid absent from this set yields NEUTRAL `key_not_in_snapshot`.
    */
   snapshotKeys?: readonly Jwk[];
+  snapshotKeyIdsOnly?: boolean;
   /** Cache namespace — the canonical agent URI. Prevents cross-agent key reuse. */
   keyScope?: string;
   /** When set, verify only this Signature-Input label. */
@@ -162,7 +165,7 @@ export interface VerifyWebBotAuthOptions {
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const WELL_KNOWN_SUFFIX = '/.well-known/http-message-signatures-directory';
-const ALLOWED_PARAMS = new Set(['created', 'expires', 'keyid', 'tag', 'alg']);
+const ALLOWED_PARAMS = new Set(['created', 'expires', 'keyid', 'tag', 'alg', 'nonce']);
 const LABEL_RE = /^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/;
 
 function isAscii(value: string): boolean {
@@ -632,7 +635,12 @@ function parseInputMember(
         parsed.error = `invalid_${name}`;
         return parsed;
       }
-      parsed.params[name] = Number(raw);
+      const seconds = Number(raw);
+      if (!Number.isSafeInteger(seconds)) {
+        parsed.error = 'invalid_' + name;
+        return parsed;
+      }
+      parsed.params[name] = seconds;
     } else {
       const decoded = unquote(raw);
       if (decoded === null || !isAscii(decoded)) {
@@ -1027,8 +1035,15 @@ async function lookupSnapshotKey(
   keyid: string,
   nowMs: number,
   subtle: SubtleLike,
+  keyIdsOnly = false,
 ): Promise<SnapshotLookup> {
   const nowSec = Math.floor(nowMs / 1000);
+  if (keyIdsOnly) {
+    const exact = sanitizeJwk(keys.find(({ kid }) => kid === keyid));
+    return exact && keyTimeValid(exact, nowSec)
+      ? { ok: true, jwk: exact }
+      : { ok: false, reason: exact ? 'snapshot_key_outside_validity' : 'key_not_in_snapshot' };
+  }
   const candidates = new Map<string, Jwk>();
   for (const raw of keys) {
     const jwk = sanitizeJwk(raw);
@@ -1083,7 +1098,17 @@ export async function verifyWebBotAuthRequest(opts: VerifyWebBotAuthOptions): Pr
         invalidReason = policy.reason ?? 'policy_failed';
         continue;
       }
+      if (parsed.coveredRaw?.some((raw) =>
+        raw.includes(';') && !/^"signature-agent";key="[A-Za-z0-9_*-]+"$/.test(raw)
+      )) {
+        invalidReason = 'unsupported_covered_component_parameter';
+        continue;
+      }
       const base = buildSignatureBase(parsed, {
+        '@method': options.requestComponents?.['@method'],
+        '@path': options.requestComponents?.['@path'],
+        '@query': options.requestComponents?.['@query'],
+        '@scheme': options.requestComponents?.['@scheme'],
         '@authority': authority,
         'signature-agent': parsed.agentComponentValue as string,
       });
@@ -1098,7 +1123,9 @@ export async function verifyWebBotAuthRequest(opts: VerifyWebBotAuthOptions): Pr
       let keySource: 'directory' | 'cache' | 'snapshot' = 'directory';
 
       if (options.snapshotKeys !== undefined) {
-        const lookup = await lookupSnapshotKey(options.snapshotKeys, keyid, nowMs, subtle);
+        const lookup = await lookupSnapshotKey(
+          options.snapshotKeys, keyid, nowMs, subtle, options.snapshotKeyIdsOnly
+        );
         if (!lookup.ok) {
           neutralReason = lookup.reason; // fail-open: key_not_in_snapshot
           continue;

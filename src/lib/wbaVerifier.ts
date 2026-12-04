@@ -1,3 +1,4 @@
+import cloudBrowserKeys from './chatgptCloudBrowserKeys.json';
 /**
  * Web Bot Auth (RFC 9421 HTTP Message Signatures) verifier facade.
  *
@@ -18,9 +19,8 @@
  *     nbf/exp honoured. There is ZERO runtime fetch against a snapshot; a missing key yields
  *     `key_not_in_snapshot` and fails open to IP/edge checks;
  *   - mapping the helper's tri-state outcome onto the legacy `WbaStatus` vocabulary;
- *   - additive proof fields for the server / `composeBotVerdict` to consume;
- *   - a BOUNDED in-memory result cache keyed by a signature nonce. Expiry is lazy on insert —
- *     no Durable Object alarms, no timers, no platform state at import time.
+ *   - additive proof fields for the server / composeBotVerdict to consume;
+ *   - fresh verification per signed request, with no signature or result cache.
  *
  * Fail-open contract is unchanged: `verifyWebBotAuth` never throws and never rejects a visitor.
  */
@@ -159,6 +159,8 @@ export interface WbaTrustedSigner {
 export interface WbaVerifyOptions {
   headers: Record<string, string | string[] | undefined>;
   authority?: string;
+  requestUrl?: URL;
+  requestMethod?: string;
   nowMs?: number;
   trust?: readonly WbaTrustedSigner[];
   /** Legacy fetch hook. Return the JWK Set body; include full headers to satisfy the
@@ -182,6 +184,11 @@ export interface WbaVerifyOptions {
  * Optional trusted-key refresh flag. Readable by callers but defaults off; this change never
  * fetches a trusted key, so the value is intentionally inert.
  */
+export const CHATGPT_CLOUD_BROWSER_ID = 'openai_agent';
+export const CHATGPT_CLOUD_BROWSER_NAME = 'ChatGPT Cloud Browser';
+export const WBA_PAGE_ATTESTATION_CONTEXT = 'intel:wba-page:v1:';
+export const WBA_PAGE_ATTESTATION_TTL_MS = 60_000;
+
 export const WBA_ALLOW_TRUSTED_KEY_REFRESH = false;
 
 /* -------------------------------------------------------------------------- */
@@ -227,10 +234,12 @@ export const WBA_PINNED_TRUSTED_SIGNERS: readonly WbaTrustedSigner[] = [
     category: 'ai_agent',
   },
   {
-    agentId: 'openai_agent',
+    agentId: CHATGPT_CLOUD_BROWSER_ID,
     operator: 'OpenAI',
-    directoryHosts: ['openai.com', 'chatgpt.com'],
-    trustScope: 'domain_well_known',
+    directoryHosts: ['chatgpt.com'],
+    canonicalAgentUri: 'https://chatgpt.com',
+    trustScope: 'exact_uri',
+    keys: cloudBrowserKeys.keys,
     category: 'ai_agent',
   },
   {
@@ -280,7 +289,7 @@ function canonicalizeAgentUri(raw: string | null | undefined): string | null {
   try {
     const url = new URL(raw.trim());
     if (url.protocol.toLowerCase() !== 'https:') return null;
-    if (url.username || url.password || url.hash) return null;
+    if (url.username || url.password || url.hash || url.search || url.port) return null;
     url.hostname = url.hostname.toLowerCase();
     if (url.port === '443') url.port = '';
     let path = url.pathname.replace(/\/+$/, '');
@@ -510,63 +519,6 @@ function toFetchLike(hook: WbaVerifyOptions['fetchDirectory']): FetchLike | unde
   };
 }
 
-/* --- bounded, in-memory result cache keyed by a signature nonce (no DO alarms) --- */
-
-const NONCE_CACHE_LIMIT = 2_048;
-const NONCE_TTL_UNVERIFIED_MS = 60_000;
-const NONCE_TTL_VERIFIED_MAX_MS = 3_600_000;
-
-interface NonceEntry {
-  result: WbaVerification;
-  expiresAtMs: number;
-}
-
-/** Module-local and bounded: Workers isolate resets it, and lazy pruning bounds memory. */
-const nonceCache = new Map<string, NonceEntry>();
-
-function fnv1a(text: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return hash >>> 0;
-}
-
-function signatureNonce(headers: WbaHeaders, authority: string): string {
-  const parts = ['signature', 'signature-input', 'signature-agent']
-    .map((name) => headerValues(headers, name).join('\u0000'))
-    .join('\u0001');
-  const combined = `${authority}\u0001${parts}`;
-  return `${fnv1a(combined).toString(36)}.${fnv1a(combined.split('').reverse().join('')).toString(36)}`;
-}
-
-function cachedResult(nonce: string, nowMs: number): WbaVerification | null {
-  const entry = nonceCache.get(nonce);
-  if (!entry) return null;
-  if (entry.expiresAtMs <= nowMs) {
-    nonceCache.delete(nonce);
-    return null;
-  }
-  return { ...entry.result, evidence: [...entry.result.evidence] };
-}
-
-function rememberResult(nonce: string, result: WbaVerification, ttlMs: number, nowMs: number): void {
-  // Lazy expiry — no timers and no Durable Object alarms.
-  for (const [key, entry] of nonceCache) {
-    if (entry.expiresAtMs <= nowMs) nonceCache.delete(key);
-  }
-  while (nonceCache.size >= NONCE_CACHE_LIMIT) {
-    const oldest = nonceCache.keys().next();
-    if (oldest.done) break;
-    nonceCache.delete(oldest.value);
-  }
-  nonceCache.set(nonce, {
-    result: { ...result, evidence: [...result.evidence] },
-    expiresAtMs: nowMs + Math.max(1, Math.min(ttlMs, NONCE_TTL_VERIFIED_MAX_MS)),
-  });
-}
-
 /* -------------------------------------------------------------------------- */
 /* Public parsing / base helpers (delegating to the vendored helper)           */
 /* -------------------------------------------------------------------------- */
@@ -692,7 +644,6 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
   const headers = options.headers ?? {};
   const authority = resolveAuthority(options, headers);
   const evidence: string[] = [];
-  let nonce = '';
 
   const finish = (status: WbaStatus, extra?: Partial<WbaVerification>): WbaVerification => ({
     status,
@@ -723,19 +674,21 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
     const rawInput = asHeaderValue(headerValues(headers, 'signature-input'));
     const rawAgent = asHeaderValue(headerValues(headers, 'signature-agent'));
 
-    nonce = signatureNonce(headers, authority);
-    const cached = cachedResult(nonce, nowMs);
-    if (cached) return cached;
+    if ([rawSignature, rawInput, rawAgent].every((value) => value === null || value === '')) {
+      return finish('absent', { reason: 'no_signature', outcome: 'NEUTRAL', evidence: ['wba.absent'] });
+    }
+    const oversized = [rawSignature, rawInput, rawAgent].some(
+      (value) => typeof value === 'string' && value.length > 8192
+    );
+    if (oversized) return finish('invalid', { reason: 'oversized_signature_headers', outcome: 'INVALID' });
 
     const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
     if (!set.present) {
-      const result = finish('absent', {
-        reason: 'no_signature',
-        outcome: 'NEUTRAL',
-        evidence: ['wba.absent'],
+      return finish('invalid', {
+        reason: 'incomplete_signature_headers',
+        outcome: 'INVALID',
+        evidence: ['wba.parse:incomplete_signature_headers'],
       });
-      rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
-      return result;
     }
     if (set.error) {
       const result = finish('invalid', {
@@ -743,7 +696,6 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
         outcome: 'INVALID',
         evidence: [`wba.parse:${set.error}`],
       });
-      rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
       return result;
     }
 
@@ -790,7 +742,7 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
 
       /* Trust boundary: only an allowlisted, first-party JWK Set URI is ever fetched. */
       const signer = findSigner(trust, canonical);
-      if (!signer) {
+      if (!signer || (signer.agentId === CHATGPT_CLOUD_BROWSER_ID && rawAgent !== '"https://chatgpt.com"')) {
         unknownResult = finish('unknown_signer', {
           reason: 'unknown_signer',
           outcome: 'INVALID',
@@ -857,10 +809,17 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
         nowMs,
         subtle: subtle as unknown as SubtleLike,
         memberLabel: member.label ?? undefined,
+        requestComponents: {
+          '@method': options.requestMethod,
+          '@path': options.requestUrl?.pathname,
+          '@query': options.requestUrl && (options.requestUrl.search || '?'),
+          '@scheme': options.requestUrl?.protocol.slice(0, -1),
+        },
+        snapshotKeyIdsOnly: signer.agentId === CHATGPT_CLOUD_BROWSER_ID,
         keyScope: canonical,
-        // A snapshot-backed signer is verified offline; NEVER pass a fetcher to it.
+        // A snapshot-backed signer is verified offline.
         snapshotKeys: snapshot.present ? snapshot.keys : undefined,
-        fetch: toFetchLike(options.fetchDirectory),
+        fetch: snapshot.present ? undefined : toFetchLike(options.fetchDirectory),
         cache: options.directoryCache ?? new Map<unknown, unknown>() as DirectoryCache,
       });
 
@@ -904,7 +863,6 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
               outcome: 'INVALID',
               evidence: [...baseEvidence, 'wba.pinned:fail'],
             });
-            rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
             return failed;
           }
           keySource = 'pinned';
@@ -920,10 +878,6 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
           directoryUrl: snapshot.present ? canonical : (outcome.directoryUrl ?? directoryUrlFor(member.agentUrl)),
           evidence: [...baseEvidence, `wba.verified:${agentHost}`],
         });
-        const expiresMs = typeof member.params.expires === 'number'
-          ? member.params.expires * 1000
-          : nowMs + NONCE_TTL_UNVERIFIED_MS;
-        rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
         return verified;
       }
 
@@ -935,15 +889,14 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
       });
     }
 
-    // Fail-open ordering: a trusted snapshot miss is inconclusive, then an unlisted signer,
-    // then the most concrete failure from an allowlisted signer.
-    const result = snapshotMissResult ?? unknownResult ?? failedResult ?? finish('unavailable', {
+    // A concrete failure outranks a snapshot miss if no member authenticated.
+    const result = (failedResult && failedResult.outcome === 'INVALID' ? failedResult : null) ??
+      unknownResult ?? snapshotMissResult ?? failedResult ?? finish('unavailable', {
       reason: 'unavailable',
       outcome: 'NEUTRAL',
       signatureCount: set.members.length,
       evidence: ['wba.unavailable'],
     });
-    rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
     return result;
   } catch {
     const result = finish('invalid', {
@@ -951,7 +904,6 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
       outcome: 'INVALID',
       evidence: ['wba.error'],
     });
-    if (nonce) rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
     return result;
   }
 }

@@ -1,0 +1,9 @@
+{
+  "source": "https://rest.db.ripe.net/search.json?source=RIPE&inverse-attribute=org&type-filter=inet6num&type-filter=inetnum&query-string=ORG-OA1485-RIPE&flags=no-referenced",
+  "registrant": "ORG-OA1485-RIPE",
+  "validUntil": "2027-02-01T00:00:00.000Z",
+  "prefixes": [
+    "2a13:9500:1e4::/48"
+  ],
+  "excludedPrefixes": []
+}

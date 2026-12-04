@@ -64,7 +64,9 @@ import {
   normalizeUserAgent,
   type ClientHintsInput,
 } from './src/shared/normalization/uaNormalizer';
-import { enrichNetwork, resolveAsnOrganization, subnetOf } from './src/server/network/asnEnricher';
+import {
+  enrichNetwork, formatAllocationIsp, registeredOpenAiAllocation, resolveAsnOrganization, subnetOf,
+} from './src/server/network/asnEnricher';
 import { ensureIdentitySchema, blockKeysFor, upsertBlocks, findCandidates, loadVisitorProfile, IDENTITY_SCHEMA_SQL } from './src/server/identity/identityIndex';
 import { resolveVisitor, upsertVisitorProfile, upsertVisitorLink, type ResolverProfile, type ResolveVisitorResult } from './src/server/identity/resolver';
 import { scoreConfidence } from './src/server/identity/confidenceScorer';
@@ -113,7 +115,6 @@ import {
 } from './src/lib/identityEngine';
 import { decideVerdictTier } from './src/lib/verdict';
 import { resolveVmIntegrity } from './src/lib/vmIntegrity';
-import { resolveAgentProofMethod } from './src/lib/aiBotDirectory';
 import {
   AGENT_REGISTRY as REGISTRY_AGENTS,
   AGENT_BY_ID as REGISTRY_AGENT_BY_ID,
@@ -134,6 +135,10 @@ import {
 } from './src/lib/agentRegistry';
 import { PINNED_PREFIXES as REGISTRY_PINNED_PREFIXES } from './src/lib/agentFeedSnapshots';
 import {
+  CHATGPT_CLOUD_BROWSER_ID,
+  CHATGPT_CLOUD_BROWSER_NAME,
+  WBA_PAGE_ATTESTATION_CONTEXT,
+  WBA_PAGE_ATTESTATION_TTL_MS,
   verifyWebBotAuth,
   parseWbaHeaders,
   buildSignatureBase,
@@ -2746,14 +2751,14 @@ function verifyPageAttestation(
   try {
     const cookie = readRequestHeader(headers, 'cookie');
     const match = /(?:^|;\s*)intel_wba=([^;]+)/.exec(cookie);
-    if (!match) return null;
+    if (!match || match[1].length > 2048 || !publicIp) return null;
     const parts = match[1].split('.');
     if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
     // The Worker signs with the current key; during rotation the previous key must still replay.
     let signatureValid = false;
     for (const secret of VISITOR_HMAC_KEYS) {
       if (secret.length < 32) continue;
-      const expected = crypto.createHmac('sha256', secret).update(parts[0]).digest('base64url');
+      const expected = crypto.createHmac('sha256', secret).update(WBA_PAGE_ATTESTATION_CONTEXT + parts[0]).digest('base64url');
       if (expected.length !== parts[1].length) continue;
       try {
         const equal = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(parts[1]));
@@ -2765,25 +2770,27 @@ function verifyPageAttestation(
     if (!signatureValid) return null;
     const payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
       op?: string; agentId?: string; host?: string;
-      uaHash?: string; ipHash?: string; exp?: number;
+      uaHash?: string; ipHash?: string; signer?: string; keyId?: string; checkedAtMs?: number; exp?: number;
     };
     const now = Date.now();
-    if (!payload.exp || payload.exp <= now || payload.exp > now + 60_000) return null;
-    if (!payload.op || !payload.agentId || payload.host !== authority) return null;
+    if (!payload.exp || !payload.checkedAtMs || payload.checkedAtMs > now ||
+        payload.exp <= now || payload.exp - payload.checkedAtMs !== WBA_PAGE_ATTESTATION_TTL_MS) return null;
+    if (!payload.op || !payload.agentId || !payload.signer || payload.host !== authority) return null;
     const uaHash = crypto.createHash('sha256').update(userAgent || '').digest('hex').slice(0, 16);
     const ipHash = crypto.createHash('sha256').update(publicIp || '').digest('hex').slice(0, 16);
     if (payload.uaHash !== uaHash || payload.ipHash !== ipHash) return null;
-    const signer = payload.op === 'Manus' ? 'api.manus.im' : 'cursorusercontent.com';
     return {
       status: 'verified',
       verified: true,
       operator: payload.op,
       agentId: payload.agentId,
-      signerHost: signer,
-      keyId: null,
+      signerHost: payload.signer,
+      keyId: payload.keyId ?? null,
       keySource: null,
-      evidence: [`Signed page-load attestation replayed within 60s (${signer})`],
-      checkedAtMs: now,
+      evidence: ['Web Bot Auth carried from the signed page (' + payload.signer + ')'],
+      checkedAtMs: payload.checkedAtMs,
+      identity: 'signed',
+      verification_method: 'page_attestation',
     };
   } catch {
     return null;
@@ -2817,7 +2824,7 @@ async function fetchWebBotAuthDirectory(
     return null;
   }
   // Untrusted / non-HTTPS signers are never fetched.
-  if (parsed.protocol !== 'https:' || !isTrustedWbaDirectoryHost(parsed.hostname)) return null;
+  if (parsed.protocol !== 'https:' || parsed.port || !isTrustedWbaDirectoryHost(parsed.hostname)) return null;
   const origin = parsed.origin;
   const nowMs = Date.now();
   const cached = aiAuthDirectoryCache.get(origin);
@@ -2828,7 +2835,8 @@ async function fetchWebBotAuthDirectory(
   const body = await fetchTextWithTimeout(
     `${origin}/.well-known/http-message-signatures-directory`,
     AI_AUTH_DIRECTORY_TIMEOUT_MS,
-    'application/json'
+    'application/json',
+    64 * 1024,
   );
   if (!body) return null;
 
@@ -3131,8 +3139,21 @@ export async function resolveAiAgentIdentity(input: AiAgentResolverInput): Promi
       ].filter(Boolean)
     : [];
 
-  const directoryHint = webBotAuth.agentUrl
-    ? await fetchWebBotAuthDirectory(webBotAuth.agentUrl)
+  if (input.webBotAuth?.verified && input.webBotAuth.agentId === CHATGPT_CLOUD_BROWSER_ID) {
+    return aiAgentResult({
+      agentId: CHATGPT_CLOUD_BROWSER_ID,
+      agentName: CHATGPT_CLOUD_BROWSER_NAME + ' \u2014 OpenAI',
+      operator: 'OpenAI',
+      executionMode: 'RFC 9421 Signed Agent',
+      verified: true,
+      confidence: 'Verified',
+      evidence: signatureEvidence,
+    });
+  }
+
+  const verifiedAgentUri = input.webBotAuth?.verified ? input.webBotAuth.agentUri : null;
+  const directoryHint = verifiedAgentUri
+    ? await fetchWebBotAuthDirectory(verifiedAgentUri)
     : null;
   const directoryEvidence = directoryHint
     ? [
@@ -3489,10 +3510,11 @@ export async function resolveAiAgentIdentity(input: AiAgentResolverInput): Promi
 
   /* ----------------------------- Rule E — OpenAI ---------------------------- */
   const openAiUa = /ChatGPT-User|OAI-SearchBot|GPTBot/i.test(ua);
-  if (webBotAuth.operator === 'openai' || openAiUa) {
+  if (openAiUa) {
     const openAiDnsNames = await confirmedNames();
     const openAiDns = hostMatchesSuffix(openAiDnsNames, OPENAI_VERIFICATION_SUFFIXES);
-    const openAiCidr = matchesAiPrefixTable(input.publicIp, ['chatgpt-user', 'gptbot', 'searchbot']);
+    const feed = /chatgpt-user/i.test(ua) ? 'chatgpt-user' : /oai-searchbot/i.test(ua) ? 'searchbot' : 'gptbot';
+    const openAiCidr = matchesAiPrefixTable(input.publicIp, [feed]);
     const openAiRangesLoaded =
       (aiBotPrefixTable.get('chatgpt-user')?.length ?? 0) > 0 ||
       (aiBotPrefixTable.get('gptbot')?.length ?? 0) > 0;
@@ -4039,7 +4061,8 @@ function splitTorAddressPort(entry: string): string {
 async function fetchTextWithTimeout(
   url: string,
   timeoutMs: number,
-  accept: string
+  accept: string,
+  maxBytes?: number,
 ): Promise<string | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -4047,9 +4070,26 @@ async function fetchTextWithTimeout(
     const response = await fetch(url, {
       signal: controller.signal,
       headers: { accept },
+      ...(maxBytes ? { redirect: 'error' as const } : {}),
     });
     if (!response.ok) return null;
-    return await response.text();
+    if (!maxBytes) return await response.text();
+    if (!response.body) return null;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) return null;
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    } finally {
+      await reader.cancel();
+    }
   } catch {
     return null;
   } finally {
@@ -5488,28 +5528,6 @@ function hardwareOnlyMatchCorroborated(
     );
   } catch {
     return false;
-  }
-}
-
-/**
- * Persist the BGP ASN and its resolved RDAP netblock organisation in the same cache row so
- * both facts are always read back together; a reassignment mismatch is reported when the
- * cached netblock org diverges from the live ASN org.
- */
-function persistRdapNetblockOrg(
-  db: DatabaseAdapter,
-  asn: string,
-  org: string
-): string | null {
-  if (!asn || asn === 'Unknown' || !org || org === 'Unknown') return null;
-  try {
-    const prefix = normalizeAsnLabel(asn) || asn;
-    db.prepare(
-      `INSERT OR REPLACE INTO rdap_prefix_cache (prefix, org, asn, fetched_at_ms) VALUES (?, ?, ?, ?)`
-    ).run(prefix, org, asn, Date.now());
-    return org;
-  } catch {
-    return null;
   }
 }
 
@@ -8781,6 +8799,10 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // evidence only: they are never promoted into location flags, ASN claims, Tor verdicts,
     // timezone hints, geo-parity fields or requestContext.edgeNetworkFlags.netFlags.
     const edgeTrusted = edgeGeo.trusted === true;
+    const connectingIp = edgeTrusted
+      ? normalizeIpCandidate(readRequestHeader(earlyRequestHeaders, 'cf-connecting-ip'))
+      : normalizeIpCandidate(req.socket?.remoteAddress || '');
+    const publicConnectingIp = connectingIp && isPublicRoutableIp(connectingIp) ? connectingIp : '';
     // Four-tier identity proof: TIER cf_edge_verified may only come from the MAC-sealed edge
     // envelope. `readEdgeGeoHeaders` blanks `verifiedBotCategory` for unsigned / forged /
     // hint envelopes; the explicit `edgeTrusted` gate is defence in depth.
@@ -9930,40 +9952,36 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       }
     };
     const wbaAuthority =
-      decodeEdgeHeader('x-intel-original-authority') || String(req.headers.host || '');
+      (edgeTrusted && decodeEdgeHeader('x-intel-original-authority')) || String(req.headers.host || '');
     const wbaHeaderBag: Record<string, string | string[] | undefined> = {
       ...rawRequestHeaders,
       'signature-agent':
-        decodeEdgeHeader('x-intel-original-signature-agent') ||
+        (edgeTrusted && decodeEdgeHeader('x-intel-original-signature-agent')) ||
         readRequestHeader(rawRequestHeaders, 'signature-agent'),
       'signature-input':
-        decodeEdgeHeader('x-intel-original-signature-input') ||
+        (edgeTrusted && decodeEdgeHeader('x-intel-original-signature-input')) ||
         readRequestHeader(rawRequestHeaders, 'signature-input'),
       'signature':
-        decodeEdgeHeader('x-intel-original-signature') ||
+        (edgeTrusted && decodeEdgeHeader('x-intel-original-signature')) ||
         readRequestHeader(rawRequestHeaders, 'signature'),
     };
     let requestWba: WbaVerification | null = null;
     try {
+      const originalUrl = edgeTrusted ? decodeEdgeHeader('x-intel-original-url') : '';
       requestWba = await verifyWebBotAuth({
         headers: wbaHeaderBag,
         authority: wbaAuthority,
+        requestUrl: originalUrl ? new URL(originalUrl) : undefined,
+        requestMethod: req.method,
         trust: WBA_TRUSTED_SIGNERS,
       });
     } catch {
       requestWba = null;
     }
-    const pageAttestation =
-      requestWba && requestWba.verified
-        ? null
-        : verifyPageAttestation(
-            rawRequestHeaders,
-            wbaAuthority,
-            fullRequestUserAgent,
-            location.publicIp
-          );
-    const effectiveWba: WbaVerification | null =
-      requestWba && requestWba.verified ? requestWba : pageAttestation;
+    const pageAttestation = requestWba?.status === 'absent'
+      ? verifyPageAttestation(rawRequestHeaders, wbaAuthority, headerRequestUserAgent, publicConnectingIp)
+      : null;
+    const effectiveWba = pageAttestation ?? requestWba;
 
     // Corroborated CDP escalation. A CDP bridge alone (Runtime leak / inspector probe) is
     // developer-tools evidence with ZERO automation weight, so docked Electron / IDE sessions
@@ -10120,7 +10138,9 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // Match the registry from the UA even for a failed/spoofed claim. The identity badge
     // carries the verification failure; the NAME must still be the exact agent token so the
     // dashboard never falls back to a generic "Spoofed AI Impostor" string.
-    const registryUaMatch = findRegistryAgent(fullRequestUserAgent);
+    const authenticatedCloudBrowser =
+      effectiveWba?.verified === true && effectiveWba.agentId === CHATGPT_CLOUD_BROWSER_ID;
+    const registryUaMatch = authenticatedCloudBrowser ? null : findRegistryAgent(fullRequestUserAgent);
     const registryAgent = registryUaMatch
       ? asLocalAgent(registryUaMatch)
       : lookupAgent(aiAgent.agentId);
@@ -10619,26 +10639,12 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       ).slice(0, 10);
     }
 
-    // Named AI agents need RFC 9421 / signed-agent / allowlist proof; ASN alone never qualifies.
-    const agentProofMethod = resolveAgentProofMethod(rawRequestHeaders);
-    // Verified-agent ledger precedence (approved correction 3): the automation family of the
-    // graded ledger must be EXEMPT whenever an identity proof of one of the STRONG tiers
-    // succeeded — not only when the registry attribution fired. Automation is expected for a
-    // verified agent and can never disqualify one, so a cryptographically verified RFC 9421
-    // signature (or its Worker-signed page-attestation equivalent), an exact official operator
-    // CIDR match, or a MAC-sealed Cloudflare verified-bot category zeroes the family even when
-    // `aiAgent` stayed undetected. `effectiveWba` is only ever a VERIFIED result, so
-    // `verified === true` is exactly "WBA verification succeeded". The old `agentProofMethod`
-    // arm stays header-PRESENCE-based and gated on `aiAgent?.detected` so a bare unsigned
-    // Signature header can never mint the exemption on its own.
-    //
-    // Four-tier identity proof inputs (kept DISTINCT — never collapsed into
-    // `ipInKnownBotCidr`): crypto_wba_signed > official_ip_feed > cf_edge_verified >
-    // declared_ua_claim. WBA proof status is read from the RAW verification result so an INVALID
-    // / FORGED signature is visible even when `effectiveWba` fell back to a page attestation.
+    // Cryptographic identity wins over automation hints. A fresh failed signature
+    // vetoes lower proof tiers and never inherits an earlier page attestation.
+    const agentProofMethod = effectiveWba?.verification_method ?? 'none';
     const wbaVerificationSucceeded = effectiveWba?.verified === true;
     const wbaProofStatus: string | undefined =
-      requestWba?.status ?? effectiveWba?.status ?? undefined;
+      effectiveWba?.status ?? undefined;
     const wbaProofFailed = isFailedWbaProof(wbaProofStatus);
     // official_ip_feed is a genuine feed match on the connecting IP, NOT `aiAgent.verified`
     // (that flag also covers signatures and FCrDNS). A signed agent without a feed match does
@@ -10658,13 +10664,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
     // score_0_100 and the automation family stays exactly zero.
     const rfc9421SignedAgent = Boolean(
       !wbaProofFailed &&
-        ((aiAgent?.detected &&
-          (agentProofMethod === 'rfc9421' ||
-            agentProofMethod === 'signed_agent' ||
-            (aiAgent as { executionMode?: string }).executionMode === 'RFC 9421 Signed Agent')) ||
-          wbaVerificationSucceeded ||
-          officialFeedProof ||
-          edgeVerifiedProof)
+        (wbaVerificationSucceeded || officialFeedProof || edgeVerifiedProof)
     );
 
     /* -------------------------------------------------------------------------- */
@@ -11062,7 +11062,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         provider:
           aiAgent?.operator || registryAgent?.provider || effectiveBotClassification.provider || 'Unknown',
         name:
-          botVerifierVerdict.agent_verdict ||
+          (authenticatedCloudBrowser ? aiAgent.agentName : botVerifierVerdict.agent_verdict) ||
           aiAgent?.agentName ||
           registryAgent?.displayName ||
           'Signed Agent',
@@ -11180,6 +11180,12 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       };
       botType = 'stealth_automation';
       botVerdict = 'bad';
+    }
+
+    const allocation = registeredOpenAiAllocation(publicConnectingIp);
+    if (allocation && hardAutomationSignals && !spoofedVerifiedBotClaim &&
+        botInfo?.identity === 'unknown' && botInfo.category === 'browser_automation') {
+      botInfo = { ...botInfo, provider: 'OpenAI', name: 'OpenAI-associated automation (Unverified)' };
     }
 
     if (spoofedVerifiedBotClaim) {
@@ -11955,12 +11961,9 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       : vpnOrRelay
       ? 'low'
       : 'low';
-    const asnOrg = String(normalizeAsnLabel(location.asn) || location.org || '');
-    const cachedRdapOrg = persistRdapNetblockOrg(db, String(location.asn || ''), asnOrg);
-    const rdapNetblockOrg =
-      typeof rawExtras.rdapNetblockOrg === 'string' && rawExtras.rdapNetblockOrg
-        ? rawExtras.rdapNetblockOrg
-        : cachedRdapOrg;
+    const asnOrg = (edgeTrusted ? edgeGeo.organization : '') || (isMissingGeoValue(location.org) ? '' : location.org);
+    const rdapNetblockOrg = allocation?.org ?? null;
+    if (allocation) securitySignals.brandName = formatAllocationIsp(allocation, location.isp, location.asn);
     const netblockReassignmentMismatch = Boolean(
       rdapNetblockOrg &&
         asnOrg &&
@@ -12121,11 +12124,18 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         // Evidence label only — no probability language until a calibration gate passes.
         confidence_label: identityConfidenceHonest.confidence_label,
       },
+      wba_status: wbaVerificationSucceeded ? 'valid' : wbaProofFailed ? 'invalid' :
+        wbaProofStatus === 'absent' ? 'absent' : 'neutral',
       server_verified: {
         browser: serverVerifiedBrowser,
         os: serverVerifiedOs,
         cf_transport: edgeTransport,
         agent_proof_method: agentProofMethod,
+        ...(effectiveWba?.verified ? {
+          agent_signer_host: effectiveWba.signerHost,
+          agent_signature_key_id: effectiveWba.keyId,
+          agent_signature_checked_at_ms: effectiveWba.checkedAtMs,
+        } : {}),
       },
       client_claimed: {
         browser: browserDevice.browser,
@@ -12140,6 +12150,15 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         // Derived from the exact same verdict as the top-level / securitySignals mirrors.
         isBot: canonicalIsBot,
         bot_type: botType,
+        bot_info: botInfo,
+        aiAgent: securitySignals.aiAgent ?? null,
+        verifiedAgentId: effectiveWba?.verified ? effectiveWba.agentId : null,
+        signatureStatus: effectiveWba?.status ?? 'unavailable',
+        ...(effectiveWba?.verified ? {
+          signerHost: effectiveWba.signerHost,
+          signatureKeyId: effectiveWba.keyId,
+          signatureCheckedAtMs: effectiveWba.checkedAtMs,
+        } : {}),
         named_operator: rfc9421SignedAgent ? aiAgent?.operator || null : null,
         operator_verification_method: agentProofMethod,
         automation_environment: String(rawSecuritySignals?.automationEnvironment || 'none'),
@@ -12178,6 +12197,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
         bgp_asn: location.asn && location.asn !== 'Unknown' ? location.asn : null,
         bgp_asn_org: asnOrg || null,
         rdap_netblock_org: rdapNetblockOrg,
+        ...(allocation ? { rdap_prefix: allocation.prefix, rdap_source: allocation.source } : {}),
         netblock_reassignment_mismatch: netblockReassignmentMismatch,
         vpn: vpnOrRelay,
         vpn_confidence: vpnConfidence,
@@ -12293,7 +12313,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       // software-rendered cloud container), otherwise "returning device".
       recognitionLabel,
       recognitionCorroborated,
-      location,
+      location: allocation ? { ...location, isp: formatAllocationIsp(allocation, location.isp, location.asn) } : location,
       // Permission-gated proximity only. The canonical envelope and this mirror share the same
       // bridge result (accuracy_m + accuracy-derived confidence); IP city is never evidence.
       ...(honestProximity
@@ -12466,6 +12486,11 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
       evidence_ledger: riskLedger.evidence_ledger,
     };
 
+    if (botInfo) {
+      res.set('X-Intel-Bot-Verdict', botInfo.name.replace(/[^\x20-\x7e]/g, '-'));
+      res.set('X-Intel-Bot-Agent', botType || 'none');
+      res.set('X-Intel-Bot-Identity', botInfo.identity);
+    }
     res.json(payload);
   } catch (err) {
     console.error('Error in /api/visitor/identify:', err);
