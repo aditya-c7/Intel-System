@@ -17,6 +17,7 @@ import { composeBotVerdict, type BotVerdictInput } from '../src/server/agents/bo
 import { RADAR_WBA_SIGNERS } from '../src/lib/radarWbaSigners';
 import {
   verifyWebBotAuth,
+  CHATGPT_CLOUD_BROWSER_ID,
   WBA_PINNED_TRUSTED_SIGNERS,
   WBA_TRUSTED_SIGNERS,
   type WbaTrustedSigner,
@@ -957,6 +958,50 @@ async function run(): Promise<void> {
     const source = readFileSync(new URL('../src/lib/wbaVerifier.ts', import.meta.url), 'utf8');
     const body = source.slice(source.indexOf('function mergeTrustedSigners'), source.indexOf('/** All trusted anchors'));
     assert.ok(!body.includes('findIndex'), 'signer merge must stay O(n) at module startup');
+  });
+
+  await check('K1', 'ChatGPT cloud browser anchor uses the first-party offline directory', () => {
+    const anchor = WBA_TRUSTED_SIGNERS.find((signer) => signer.agentId === CHATGPT_CLOUD_BROWSER_ID);
+    assert.equal(anchor?.canonicalAgentUri, 'https://chatgpt.com');
+    assert.deepEqual(anchor?.directoryHosts, ['chatgpt.com']);
+    assert.ok(anchor?.keys?.length);
+  });
+
+  await check('K2', 'ChatGPT signature binds request components, supports nonce and honors key rotation offline', async () => {
+    const agent = '"https://chatgpt.com"';
+    const signatureInput =
+      '("@authority" "signature-agent" "@method" "@path");created=' + created + ';expires=' + expires +
+      ';alg="ed25519";keyid="' + keyid + '";nonce="test-request";tag="web-bot-auth"';
+    const signatureBase = [
+      '"@authority": ' + authority, '"signature-agent": ' + agent,
+      '"@method": GET', '"@path": /', '"@signature-params": ' + signatureInput,
+    ].join('\n');
+    const request = {
+      headers: {
+        signature: 'sig1=:' + await signatureB64(signatureBase) + ':',
+        'signature-input': 'sig1=' + signatureInput,
+        'signature-agent': agent,
+      },
+      authority, nowMs,
+      requestUrl: new URL('https://' + authority + '/'),
+      requestMethod: 'GET',
+    };
+    const anchor = WBA_TRUSTED_SIGNERS.find((signer) => signer.agentId === CHATGPT_CLOUD_BROWSER_ID)!;
+    const syntheticKey = { x, kid: keyid, nbf: created - 1, exp: expires + 1 };
+    let fetchCalls = 0;
+    const trust = [{ ...anchor, keys: [syntheticKey] }];
+    const run = { ...request, trust, fetchDirectory: async () => { fetchCalls++; return null; } };
+    assert.equal((await verifyWebBotAuth(run)).verified, true);
+    assert.equal((await verifyWebBotAuth({ ...run, requestMethod: 'POST' })).verified, false);
+    assert.equal((await verifyWebBotAuth({ ...run, requestUrl: new URL('/other', request.requestUrl) })).verified, false);
+    assert.equal((await verifyWebBotAuth({ ...run, authority: 'other.example' })).verified, false);
+    assert.equal((await verifyWebBotAuth({ ...run, nowMs: (expires + 1) * 1000 })).status, 'expired');
+    const rotated = { ...syntheticKey, exp: Math.floor(nowMs / 1000) - 1 };
+    assert.equal((await verifyWebBotAuth({ ...run, trust: [{ ...anchor, keys: [rotated] }] })).verified, false);
+    assert.equal((await verifyWebBotAuth({ ...run, trust: [{ ...anchor, keys: [] }] })).status, 'key_not_in_snapshot');
+    assert.equal((await verifyWebBotAuth({ ...run, headers: { 'signature-agent': agent } })).status, 'invalid');
+    assert.equal((await verifyWebBotAuth({ ...run, headers: { ...request.headers, signature: dummySignature() } })).status, 'invalid');
+    assert.equal(fetchCalls, 0);
   });
 }
 

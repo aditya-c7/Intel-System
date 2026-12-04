@@ -2652,26 +2652,6 @@ function detectAiBotFromServerSignals(params) {
   }
   return { detected: false, botType: null, botInfo: null };
 }
-function headerValue2(headers, name) {
-  const value = headers[name];
-  if (Array.isArray(value)) return value.join(", ");
-  return typeof value === "string" ? value : "";
-}
-function resolveAgentProofMethod(headers, allowlistedAgents = []) {
-  const signatureInput = headerValue2(headers, "signature-input");
-  const signature = headerValue2(headers, "signature");
-  const signatureAgent = headerValue2(headers, "signature-agent");
-  const rfc9421 = Boolean(signatureInput && signature && /keyid/i.test(signatureInput));
-  if (rfc9421) return "rfc9421";
-  if (signatureAgent && signature && signatureInput) return "signed_agent";
-  if (allowlistedAgents.length > 0) {
-    const ua = headerValue2(headers, "user-agent");
-    if (allowlistedAgents.some((agent) => agent && ua.toLowerCase().includes(agent.toLowerCase()))) {
-      return "allowlist";
-    }
-  }
-  return "none";
-}
 
 // src/server/agents/botVerifier.ts
 var CORROBORATED_CDP_REASON_ID = "bot.stealth-automation-uncorroborated";
@@ -3424,7 +3404,7 @@ function hasRealBrand(brands) {
     (b) => !!b && !GREASE_RE.test(b.brand) && !isPlaceholderVersion(b.version)
   );
 }
-function headerValue3(secCh, name) {
+function headerValue2(secCh, name) {
   if (!secCh) return "";
   const lower = name.toLowerCase();
   for (const key of Object.keys(secCh)) {
@@ -3457,19 +3437,19 @@ function parseFormFactors(value) {
   return parseBrandList(value).map((entry) => entry.brand.trim()).filter((brand) => brand.length > 0);
 }
 function parseSecCh(secCh) {
-  const fullListRaw = headerValue3(secCh, "sec-ch-ua-full-version-list");
-  const majorListRaw = headerValue3(secCh, "sec-ch-ua");
+  const fullListRaw = headerValue2(secCh, "sec-ch-ua-full-version-list");
+  const majorListRaw = headerValue2(secCh, "sec-ch-ua");
   const brands = fullListRaw ? parseBrandList(fullListRaw) : parseBrandList(majorListRaw);
   return {
     brands: filterBrands(brands),
     hasFullVersionList: Boolean(fullListRaw),
-    platform: unquote(headerValue3(secCh, "sec-ch-ua-platform")),
-    platformVersion: unquote(headerValue3(secCh, "sec-ch-ua-platform-version")),
-    model: unquote(headerValue3(secCh, "sec-ch-ua-model")),
-    architecture: unquote(headerValue3(secCh, "sec-ch-ua-arch")),
-    bitness: unquote(headerValue3(secCh, "sec-ch-ua-bitness")),
-    formFactors: parseFormFactors(headerValue3(secCh, "sec-ch-ua-form-factors")),
-    wow64: parseWow64(headerValue3(secCh, "sec-ch-ua-wow64"))
+    platform: unquote(headerValue2(secCh, "sec-ch-ua-platform")),
+    platformVersion: unquote(headerValue2(secCh, "sec-ch-ua-platform-version")),
+    model: unquote(headerValue2(secCh, "sec-ch-ua-model")),
+    architecture: unquote(headerValue2(secCh, "sec-ch-ua-arch")),
+    bitness: unquote(headerValue2(secCh, "sec-ch-ua-bitness")),
+    formFactors: parseFormFactors(headerValue2(secCh, "sec-ch-ua-form-factors")),
+    wow64: parseWow64(headerValue2(secCh, "sec-ch-ua-wow64"))
   };
 }
 function resolveHeadlessMode(ua, uad, secCh) {
@@ -4457,6 +4437,605 @@ function clientHintsMiddleware(req, res, next) {
   next();
 }
 
+// src/lib/officialBotFeeds.ts
+var DAY2 = 24 * 60 * 60 * 1e3;
+var GOOGLE_MAX_AGE = 2 * DAY2;
+var PERPLEXITY_MAX_AGE = 10 * DAY2;
+var GOOGLE_FCRDNS = [".googlebot.com", ".google.com"];
+var BING_FCRDNS = [".search.msn.com", ".bing.com"];
+var APPLE_FCRDNS = [".applebot.apple.com"];
+var OFFICIAL_FEEDS = Object.freeze([
+  // Google — https://developers.google.com/search/apis/ipranges/
+  { id: "common-crawlers", operator: "Google", url: "https://developers.google.com/search/apis/ipranges/common-crawlers.json", refresh: "daily", defaultMaxAgeMs: GOOGLE_MAX_AGE, uaHints: ["googlebot"], fcrdnsSuffixes: GOOGLE_FCRDNS },
+  { id: "special-crawlers", operator: "Google", url: "https://developers.google.com/search/apis/ipranges/special-crawlers.json", refresh: "daily", defaultMaxAgeMs: GOOGLE_MAX_AGE, uaHints: ["googlebot-image", "googlebot-news", "googlebot-video"], fcrdnsSuffixes: GOOGLE_FCRDNS },
+  { id: "user-triggered-fetchers", operator: "Google", url: "https://developers.google.com/search/apis/ipranges/user-triggered-fetchers.json", refresh: "daily", defaultMaxAgeMs: GOOGLE_MAX_AGE, uaHints: ["google-web-preview", "google-read-aloud", "google-translate"], fcrdnsSuffixes: GOOGLE_FCRDNS },
+  { id: "user-triggered-fetchers-google", operator: "Google", url: "https://developers.google.com/search/apis/ipranges/user-triggered-fetchers-google.json", refresh: "daily", defaultMaxAgeMs: GOOGLE_MAX_AGE, uaHints: ["google"], fcrdnsSuffixes: GOOGLE_FCRDNS },
+  { id: "user-triggered-agents", operator: "Google", url: "https://developers.google.com/search/apis/ipranges/user-triggered-agents.json", refresh: "daily", defaultMaxAgeMs: GOOGLE_MAX_AGE, uaHints: ["google-extended", "google-web-preview"], fcrdnsSuffixes: GOOGLE_FCRDNS },
+  // OpenAI — https://openai.com/<feed>.json (IP list + UA only; no FCrDNS contract)
+  { id: "gptbot", operator: "OpenAI", url: "https://openai.com/gptbot.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["gptbot"], fcrdnsSuffixes: [] },
+  { id: "searchbot", operator: "OpenAI", url: "https://openai.com/searchbot.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["oai-searchbot"], fcrdnsSuffixes: [] },
+  { id: "chatgpt-user", operator: "OpenAI", url: "https://openai.com/chatgpt-user.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["chatgpt-user"], fcrdnsSuffixes: [] },
+  { id: "adsbot", operator: "OpenAI", url: "https://openai.com/adsbot.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["adsbot"], fcrdnsSuffixes: [] },
+  // Anthropic (IP list + UA only)
+  { id: "claude", operator: "Anthropic", url: "https://claude.com/crawling/bots.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["claudebot", "claude-web", "anthropic"], fcrdnsSuffixes: [] },
+  // Perplexity (weekly IP list + UA only; predominantly /32 — never broaden)
+  { id: "perplexitybot", operator: "Perplexity", url: "https://www.perplexity.com/perplexitybot.json", refresh: "weekly", defaultMaxAgeMs: PERPLEXITY_MAX_AGE, uaHints: ["perplexitybot"], fcrdnsSuffixes: [] },
+  { id: "perplexity-user", operator: "Perplexity", url: "https://www.perplexity.com/perplexity-user.json", refresh: "weekly", defaultMaxAgeMs: PERPLEXITY_MAX_AGE, uaHints: ["perplexity-user"], fcrdnsSuffixes: [] },
+  // Bing / Microsoft (publishes FCrDNS suffix contract)
+  { id: "bingbot", operator: "Microsoft", url: "https://www.bing.com/toolbox/bingbot.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["bingbot", "bingpreview"], fcrdnsSuffixes: BING_FCRDNS },
+  // Apple (publishes FCrDNS suffix contract)
+  { id: "applebot", operator: "Apple", url: "https://search.developer.apple.com/applebot.json", refresh: null, defaultMaxAgeMs: null, uaHints: ["applebot"], fcrdnsSuffixes: APPLE_FCRDNS }
+]);
+var FEED_BY_ID = new Map(OFFICIAL_FEEDS.map((d) => [d.id, d]));
+var FEEDS_BY_OPERATOR = /* @__PURE__ */ new Map();
+for (const def of OFFICIAL_FEEDS) {
+  const key = def.operator.toLowerCase();
+  const list = FEEDS_BY_OPERATOR.get(key);
+  if (list) list.push(def);
+  else FEEDS_BY_OPERATOR.set(key, [def]);
+}
+function maskFor(bits, prefixLen) {
+  if (prefixLen <= 0) return 0n;
+  return (1n << BigInt(prefixLen)) - 1n << BigInt(bits - prefixLen);
+}
+function parseIpv4Address(value) {
+  if (value.length < 7 || value.length > 15) return null;
+  const parts = value.split(".");
+  if (parts.length !== 4) return null;
+  let result = 0n;
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    result = result << 8n | BigInt(octet);
+  }
+  return result;
+}
+function parseHextet(value) {
+  if (value.length < 1 || value.length > 4) return null;
+  let result = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    let digit;
+    if (code >= 48 && code <= 57) digit = code - 48;
+    else if (code >= 97 && code <= 102) digit = code - 87;
+    else if (code >= 65 && code <= 70) digit = code - 55;
+    else return null;
+    result = result * 16 + digit;
+  }
+  return result;
+}
+function parseIpv6Address(input) {
+  if (input.length < 2 || input.length > 45) return null;
+  let body = input;
+  if (body.includes(".")) {
+    const colon = body.lastIndexOf(":");
+    if (colon < 0) return null;
+    const tail = body.slice(colon + 1);
+    const v4 = parseIpv4Address(tail);
+    if (v4 === null) return null;
+    const hi = Number(v4 >> 16n & 0xffffn).toString(16);
+    const lo = Number(v4 & 0xffffn).toString(16);
+    body = body.slice(0, colon + 1) + hi + ":" + lo;
+  }
+  let groups;
+  const compression = body.indexOf("::");
+  if (compression !== -1) {
+    if (body.indexOf("::", compression + 2) !== -1) return null;
+    const leftRaw = body.slice(0, compression);
+    const rightRaw = body.slice(compression + 2);
+    const left = leftRaw === "" ? [] : leftRaw.split(":");
+    const right = rightRaw === "" ? [] : rightRaw.split(":");
+    if (left.some((g) => g === "") || right.some((g) => g === "")) return null;
+    if (left.length + right.length >= 8) return null;
+    const parsedLeft = left.map(parseHextet);
+    const parsedRight = right.map(parseHextet);
+    if (parsedLeft.some((g) => g === null) || parsedRight.some((g) => g === null)) return null;
+    const zeros = new Array(8 - left.length - right.length).fill(0);
+    groups = [...parsedLeft, ...zeros, ...parsedRight];
+  } else {
+    const raw = body.split(":");
+    if (raw.length !== 8 || raw.some((g) => g === "")) return null;
+    const parsed = raw.map(parseHextet);
+    if (parsed.some((g) => g === null)) return null;
+    groups = parsed;
+  }
+  if (groups.length !== 8) return null;
+  let value = 0n;
+  for (const group of groups) value = value << 16n | BigInt(group);
+  return value;
+}
+function parseCidr(value, version) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (text.length === 0) return null;
+  const slash = text.indexOf("/");
+  if (slash <= 0 || slash !== text.lastIndexOf("/")) return null;
+  const addressText = text.slice(0, slash);
+  const lenText = text.slice(slash + 1);
+  const lenPattern = version === 4 ? /^\d{1,2}$/ : /^\d{1,3}$/;
+  if (!lenPattern.test(lenText)) return null;
+  const prefixLen = Number(lenText);
+  if (prefixLen < 0 || prefixLen > (version === 4 ? 32 : 128)) return null;
+  const address = version === 4 ? parseIpv4Address(addressText) : parseIpv6Address(addressText);
+  if (address === null) return null;
+  const bits = version === 4 ? 32 : 128;
+  const mask = maskFor(bits, prefixLen);
+  const network = address & mask;
+  if (network !== address) return null;
+  return { version, cidr: `${addressText}/${prefixLen}`, prefixLen, network, mask };
+}
+function parseIpAddress(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (text.length === 0 || text.length > 45) return null;
+  if (text.includes("/") || text.includes("%") || text.includes(" ")) return null;
+  if (text.includes(":")) {
+    const parsed2 = parseIpv6Address(text);
+    return parsed2 === null ? null : { version: 6, value: parsed2 };
+  }
+  const parsed = parseIpv4Address(text);
+  return parsed === null ? null : { version: 4, value: parsed };
+}
+var EMPTY_FEED = Object.freeze({
+  creationTimeRaw: null,
+  creationTimeMs: null,
+  prefixes: Object.freeze([]),
+  rejectedCount: 0
+});
+var EMPTY_FEED_CACHE = Object.freeze({ entries: Object.freeze({}) });
+
+// src/server/network/openAiAllocations.json
+var openAiAllocations_default = {
+  source: "https://rest.db.ripe.net/search.json?source=RIPE&inverse-attribute=org&type-filter=inet6num&type-filter=inetnum&query-string=ORG-OA1485-RIPE&flags=no-referenced",
+  registrant: "ORG-OA1485-RIPE",
+  validUntil: "2026-12-12T00:00:00.000Z",
+  prefixes: [
+    "2a13:9500:1e4::/48"
+  ],
+  excludedPrefixes: [],
+  routeOrigins: {
+    "2a13:9500:1e4::/48": [
+      "13335"
+    ]
+  },
+  crawlerFeeds: {
+    gptbot: [
+      "132.196.86.0/24",
+      "172.182.202.0/25",
+      "172.182.207.0/25",
+      "20.125.66.80/28",
+      "20.171.206.0/24",
+      "20.171.207.0/24",
+      "4.227.36.0/25",
+      "52.230.152.0/24",
+      "74.7.175.128/25",
+      "74.7.227.0/25",
+      "74.7.227.128/25",
+      "74.7.228.0/25",
+      "74.7.230.0/25",
+      "74.7.241.0/25",
+      "74.7.241.128/25",
+      "74.7.242.0/25",
+      "74.7.243.128/25",
+      "74.7.244.0/25"
+    ],
+    "chatgpt-user": [
+      "104.208.184.192/28",
+      "104.210.139.192/28",
+      "104.210.139.224/28",
+      "104.210.140.16/28",
+      "104.44.128.240/28",
+      "128.85.198.32/28",
+      "13.65.138.112/28",
+      "13.67.72.16/28",
+      "13.71.2.208/28",
+      "13.76.116.80/28",
+      "13.76.32.208/28",
+      "13.78.76.112/28",
+      "13.83.167.128/28",
+      "13.83.237.176/28",
+      "132.196.82.48/28",
+      "134.138.52.128/28",
+      "134.138.52.16/28",
+      "134.138.52.64/28",
+      "134.138.52.96/28",
+      "134.138.57.176/28",
+      "134.138.57.64/28",
+      "134.138.57.80/28",
+      "134.138.58.32/28",
+      "134.149.233.80/28",
+      "134.33.102.192/28",
+      "135.116.136.160/28",
+      "135.116.84.112/28",
+      "135.119.98.112/28",
+      "135.13.64.240/28",
+      "135.220.73.208/28",
+      "135.220.73.240/28",
+      "135.233.181.16/28",
+      "135.237.131.208/28",
+      "135.237.133.48/28",
+      "137.135.191.176/28",
+      "138.91.46.96/28",
+      "145.132.136.96/28",
+      "158.158.103.32/28",
+      "158.158.5.32/28",
+      "158.158.7.32/28",
+      "168.63.252.240/28",
+      "172.132.67.96/28",
+      "172.134.248.0/28",
+      "172.134.248.16/28",
+      "172.162.248.64/28",
+      "172.170.1.80/28",
+      "172.170.225.0/28",
+      "172.170.241.80/28",
+      "172.172.206.48/28",
+      "172.175.152.224/28",
+      "172.178.140.144/28",
+      "172.178.141.112/28",
+      "172.178.141.128/28",
+      "172.183.143.224/28",
+      "172.183.222.128/28",
+      "172.192.112.208/28",
+      "172.197.160.192/28",
+      "172.197.163.32/28",
+      "172.197.202.176/28",
+      "172.197.203.16/28",
+      "172.198.161.128/28",
+      "172.198.52.224/28",
+      "172.198.52.240/28",
+      "172.198.58.176/28",
+      "172.198.78.192/28",
+      "172.198.79.112/28",
+      "172.199.137.80/28",
+      "172.202.52.96/28",
+      "172.204.18.48/28",
+      "172.204.28.224/28",
+      "172.204.29.176/28",
+      "172.204.29.192/28",
+      "172.204.96.80/28",
+      "172.205.189.192/28",
+      "172.206.38.240/28",
+      "172.207.1.32/28",
+      "172.212.172.160/28",
+      "172.212.231.112/28",
+      "172.212.231.96/28",
+      "172.215.215.32/28",
+      "191.232.238.96/28",
+      "191.233.197.0/28",
+      "191.233.199.160/28",
+      "191.234.167.144/28",
+      "191.235.99.160/28",
+      "191.237.249.64/28",
+      "20.102.212.144/28",
+      "20.113.211.112/28",
+      "20.113.225.112/28",
+      "20.118.254.192/28",
+      "20.118.254.208/28",
+      "20.118.254.224/28",
+      "20.118.254.240/28",
+      "20.125.112.224/28",
+      "20.125.144.144/28",
+      "20.15.237.208/28",
+      "20.161.75.208/28",
+      "20.165.109.32/28",
+      "20.168.7.192/28",
+      "20.169.118.16/28",
+      "20.169.73.32/28",
+      "20.169.73.64/28",
+      "20.169.78.128/28",
+      "20.169.78.160/28",
+      "20.169.78.192/28",
+      "20.169.78.48/28",
+      "20.169.78.64/28",
+      "20.169.86.224/28",
+      "20.169.86.240/28",
+      "20.17.108.192/28",
+      "20.170.184.16/28",
+      "20.170.184.32/28",
+      "20.170.184.48/28",
+      "20.170.184.64/28",
+      "20.170.184.80/28",
+      "20.172.29.32/28",
+      "20.189.206.112/28",
+      "20.192.5.176/28",
+      "20.194.1.0/28",
+      "20.195.206.224/28",
+      "20.195.206.240/28",
+      "20.196.213.160/28",
+      "20.196.92.176/28",
+      "20.197.251.144/28",
+      "20.199.211.160/28",
+      "20.199.242.0/28",
+      "20.199.243.192/28",
+      "20.200.212.240/28",
+      "20.203.190.208/28",
+      "20.204.112.64/28",
+      "20.206.101.192/28",
+      "20.206.103.80/28",
+      "20.208.196.80/28",
+      "20.210.211.192/28",
+      "20.212.62.208/28",
+      "20.215.187.208/28",
+      "20.215.219.128/28",
+      "20.215.219.160/28",
+      "20.215.219.208/28",
+      "20.218.30.240/28",
+      "20.218.31.128/28",
+      "20.218.47.192/28",
+      "20.218.47.208/28",
+      "20.218.47.224/28",
+      "20.218.47.240/28",
+      "20.219.161.192/28",
+      "20.219.184.96/28",
+      "20.219.29.208/28",
+      "20.219.30.112/28",
+      "20.219.71.192/28",
+      "20.221.78.80/28",
+      "20.222.28.96/28",
+      "20.222.36.192/28",
+      "20.222.59.224/28",
+      "20.226.108.176/28",
+      "20.227.140.32/28",
+      "20.228.106.176/28",
+      "20.235.167.48/28",
+      "20.235.87.224/28",
+      "20.24.18.144/28",
+      "20.24.189.176/28",
+      "20.249.63.208/28",
+      "20.250.136.64/28",
+      "20.250.6.128/28",
+      "20.254.201.208/28",
+      "20.41.226.160/28",
+      "20.45.178.144/28",
+      "20.52.118.0/28",
+      "20.55.229.144/28",
+      "20.56.38.160/28",
+      "20.57.199.192/28",
+      "20.59.229.32/28",
+      "20.63.180.96/28",
+      "20.63.221.64/28",
+      "20.65.156.80/28",
+      "20.65.170.144/28",
+      "20.68.151.224/28",
+      "20.70.48.32/28",
+      "20.78.100.240/28",
+      "20.78.130.48/28",
+      "20.78.132.48/28",
+      "20.78.197.96/28",
+      "20.80.77.144/28",
+      "20.83.243.176/28",
+      "20.83.39.160/28",
+      "20.89.220.64/28",
+      "20.98.18.80/28",
+      "23.101.217.176/28",
+      "23.102.140.144/28",
+      "23.102.141.32/28",
+      "23.98.142.176/28",
+      "23.98.186.176/28",
+      "23.98.186.192/28",
+      "23.98.186.64/28",
+      "23.98.186.96/28",
+      "4.151.119.48/28",
+      "4.151.71.176/28",
+      "4.184.61.192/28",
+      "4.189.118.208/28",
+      "4.189.119.48/28",
+      "4.193.45.192/28",
+      "4.197.115.112/28",
+      "4.197.22.112/28",
+      "4.197.64.0/28",
+      "4.197.64.16/28",
+      "4.197.64.48/28",
+      "4.197.64.64/28",
+      "4.201.102.32/28",
+      "4.201.102.48/28",
+      "4.201.102.96/28",
+      "4.201.232.64/28",
+      "4.201.52.48/28",
+      "4.201.58.144/28",
+      "4.201.67.144/28",
+      "4.201.67.32/28",
+      "4.205.128.176/28",
+      "4.205.27.128/28",
+      "4.218.24.64/28",
+      "4.226.200.16/28",
+      "4.226.226.32/28",
+      "4.228.101.112/28",
+      "4.232.94.208/28",
+      "40.116.73.208/28",
+      "40.119.36.240/28",
+      "40.124.155.160/28",
+      "40.124.161.0/28",
+      "40.124.164.32/28",
+      "40.124.218.208/28",
+      "40.124.218.224/28",
+      "40.124.227.208/28",
+      "40.124.234.176/28",
+      "40.124.249.160/28",
+      "40.124.249.176/28",
+      "40.67.164.144/28",
+      "40.74.200.208/28",
+      "40.74.202.80/28",
+      "40.81.234.144/28",
+      "40.81.67.96/28",
+      "40.84.221.208/28",
+      "40.84.221.224/28",
+      "48.210.238.0/28",
+      "48.215.128.176/28",
+      "48.215.128.192/28",
+      "48.221.184.80/28",
+      "48.221.184.96/28",
+      "48.221.40.176/28",
+      "51.107.73.176/28",
+      "51.116.2.80/28",
+      "51.116.221.96/28",
+      "51.142.84.16/28",
+      "51.57.0.96/28",
+      "51.57.158.112/28",
+      "51.57.158.128/28",
+      "51.57.158.144/28",
+      "51.57.158.96/28",
+      "51.57.163.16/28",
+      "51.57.163.32/28",
+      "51.59.24.64/28",
+      "51.59.24.80/28",
+      "51.59.48.80/28",
+      "51.8.155.112/28",
+      "51.8.155.48/28",
+      "52.141.1.0/28",
+      "52.141.1.208/28",
+      "52.141.20.16/28",
+      "52.147.52.144/28",
+      "52.148.129.32/28",
+      "52.148.4.16/28",
+      "52.156.77.144/28",
+      "52.159.227.32/28",
+      "52.159.249.96/28",
+      "52.161.49.96/28",
+      "52.165.212.48/28",
+      "52.172.129.160/28",
+      "52.173.219.112/28",
+      "52.173.219.96/28",
+      "52.173.221.16/28",
+      "52.173.221.176/28",
+      "52.173.221.208/28",
+      "52.173.234.16/28",
+      "52.173.234.80/28",
+      "52.173.235.0/28",
+      "52.176.139.64/28",
+      "52.183.217.240/28",
+      "52.190.137.144/28",
+      "52.190.137.16/28",
+      "52.190.139.48/28",
+      "52.190.142.64/28",
+      "52.190.190.16/28",
+      "52.190.251.112/28",
+      "52.225.75.208/28",
+      "52.231.30.48/28",
+      "52.231.34.176/28",
+      "52.231.39.144/28",
+      "52.231.50.64/28",
+      "52.236.94.144/28",
+      "52.241.146.208/28",
+      "52.242.132.224/28",
+      "52.242.132.240/28",
+      "52.248.46.224/28",
+      "52.253.140.64/28",
+      "52.255.109.144/28",
+      "52.255.109.80/28",
+      "52.255.109.96/28",
+      "52.255.111.0/28",
+      "52.255.111.80/28",
+      "57.153.213.64/28",
+      "57.154.174.112/28",
+      "57.154.175.0/28",
+      "57.154.187.32/28",
+      "68.154.28.96/28",
+      "68.220.57.64/28",
+      "68.221.180.96/28",
+      "68.221.77.176/28",
+      "70.153.189.192/28",
+      "70.153.32.16/28",
+      "70.153.32.32/28",
+      "70.153.87.224/28",
+      "70.156.152.96/28",
+      "74.152.51.224/28",
+      "74.152.65.144/28",
+      "74.152.67.176/28",
+      "74.159.127.128/28",
+      "74.159.51.96/28",
+      "74.159.8.16/28",
+      "74.161.200.96/28",
+      "74.224.217.64/28",
+      "74.226.253.160/28",
+      "74.248.37.160/28",
+      "74.7.104.240/28",
+      "74.7.108.96/28",
+      "74.7.35.112/28",
+      "74.7.35.48/28",
+      "74.7.36.128/28",
+      "74.7.36.144/28",
+      "74.7.36.224/28",
+      "74.7.36.64/28",
+      "74.7.36.80/28",
+      "74.7.36.96/28",
+      "85.211.128.16/28",
+      "85.211.128.32/28",
+      "9.129.0.0/16",
+      "9.160.107.112/28",
+      "9.160.107.48/28",
+      "9.160.128.16/28",
+      "9.160.128.64/28",
+      "9.160.163.128/28",
+      "9.160.34.144/28",
+      "9.160.36.16/28",
+      "9.160.96.16/28",
+      "9.163.101.48/28",
+      "9.205.128.32/28",
+      "9.205.128.48/28",
+      "9.205.25.128/28",
+      "9.205.30.128/28",
+      "9.205.30.144/28",
+      "9.205.30.176/28",
+      "9.205.8.48/28",
+      "9.205.8.64/28",
+      "9.205.93.224/28",
+      "9.205.93.240/28",
+      "9.205.94.0/28",
+      "9.205.94.144/28",
+      "9.223.181.208/28",
+      "9.234.96.192/28",
+      "9.234.97.96/28"
+    ],
+    searchbot: [
+      "104.210.140.128/28",
+      "13.66.216.176/28",
+      "135.234.64.0/24",
+      "172.182.193.224/28",
+      "172.182.193.80/28",
+      "172.182.194.144/28",
+      "172.182.194.32/28",
+      "172.182.195.48/28",
+      "172.182.209.208/28",
+      "172.182.211.192/28",
+      "172.182.213.192/28",
+      "172.182.224.0/28",
+      "172.203.190.112/28",
+      "172.203.190.128/28",
+      "172.203.190.80/28",
+      "20.14.99.96/28",
+      "20.168.18.32/28",
+      "20.169.6.224/28",
+      "20.169.7.48/28",
+      "20.169.77.0/25",
+      "20.171.123.64/28",
+      "20.171.53.224/28",
+      "20.25.151.224/28",
+      "20.42.10.176/28",
+      "23.102.145.48/28",
+      "4.227.36.0/25",
+      "40.67.175.0/25",
+      "40.90.214.16/28",
+      "51.8.102.0/24",
+      "74.7.175.128/25",
+      "74.7.228.0/25",
+      "74.7.228.128/25",
+      "74.7.229.0/25",
+      "74.7.229.128/25",
+      "74.7.230.0/25",
+      "74.7.241.128/25",
+      "74.7.242.128/25",
+      "74.7.243.0/25",
+      "74.7.244.0/25"
+    ],
+    "openai-adsbot": [
+      "130.131.229.128/25",
+      "20.168.90.128/25"
+    ]
+  }
+};
+
 // src/server/network/asnRegistry.json
 var asnRegistry_default = [
   {
@@ -4729,17 +5308,37 @@ var asnRegistry_default = [
 var REGISTRY = asnRegistry_default;
 var REGISTRY_BY_ASN = /* @__PURE__ */ new Map();
 for (const entry of REGISTRY) REGISTRY_BY_ASN.set(entry.asn, entry);
-var REGISTRY_PREFIXES = (() => {
-  const ranges = [];
-  for (const entry of REGISTRY) {
-    for (const prefix of entry.sample_prefixes ?? []) {
-      const parsed = parseIpv4Prefix(prefix);
-      if (parsed) ranges.push({ ...parsed, prefix, entry });
-    }
-  }
-  ranges.sort((a, b) => b.prefixLength - a.prefixLength);
-  return ranges;
-})();
+var REGISTRY_PREFIXES = REGISTRY.flatMap(
+  (entry) => (entry.sample_prefixes ?? []).flatMap((cidr) => {
+    const prefix = parseCidr(cidr, cidr.includes(":") ? 6 : 4);
+    return prefix ? [{ prefix, entry }] : [];
+  })
+).sort((a, b) => b.prefix.prefixLen - a.prefix.prefixLen);
+var REGISTERED_ALLOCATIONS = [
+  ...openAiAllocations_default.prefixes.map((cidr) => ({ cidr, registered: true })),
+  ...openAiAllocations_default.excludedPrefixes.map((cidr) => ({ cidr, registered: false }))
+].flatMap(({ cidr, registered }) => {
+  const prefix = parseCidr(cidr, cidr.includes(":") ? 6 : 4);
+  return prefix ? [{ ...prefix, registered }] : [];
+}).sort((a, b) => b.prefixLen - a.prefixLen || Number(a.registered) - Number(b.registered));
+var ALLOCATION_EXPIRY_MS = Date.parse(openAiAllocations_default.validUntil);
+function registeredOpenAiAllocation(ip, nowMs = Date.now()) {
+  if (nowMs >= ALLOCATION_EXPIRY_MS) return null;
+  const address = parseIpAddress(ip);
+  if (!address) return null;
+  const match = REGISTERED_ALLOCATIONS.find(
+    ({ version, mask, network }) => version === address.version && (address.value & mask) === network
+  );
+  return match?.registered ? {
+    org: "OpenAI",
+    prefix: match.cidr,
+    source: "https://rdap.db.ripe.net/ip/" + match.cidr
+  } : null;
+}
+function formatAllocationIsp(allocation, isp, asn) {
+  if (!allocation) return isp;
+  return /^(?:AS)?13335$/i.test(asn) ? "OpenAI via Cloudflare (AS13335)" : allocation.org;
+}
 function parseIpv4(text) {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text.trim());
   if (!match) return null;
@@ -4747,32 +5346,18 @@ function parseIpv4(text) {
   if (octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) return null;
   return (octets[0] << 24 | octets[1] << 16 | octets[2] << 8 | octets[3]) >>> 0;
 }
-function parseIpv4Prefix(prefix) {
-  const [addressPart, lengthPart] = prefix.split("/");
-  const base = parseIpv4(addressPart ?? "");
-  const prefixLength = Number.parseInt(lengthPart ?? "", 10);
-  if (base === null || !Number.isInteger(prefixLength) || prefixLength < 0 || prefixLength > 32) return null;
-  const mask = prefixLength === 0 ? 0 : 4294967295 << 32 - prefixLength >>> 0;
-  const first = (base & mask) >>> 0;
-  const last = (first | mask ^ 4294967295) >>> 0;
-  return { first, last, prefixLength };
-}
-function ipv4InRanges(ip) {
-  const value = parseIpv4(ip);
-  if (value === null) return null;
-  for (const range of REGISTRY_PREFIXES) {
-    if (value >= range.first && value <= range.last) return range;
-  }
-  return null;
-}
 function registryEntryForAsn(asn) {
   const value = typeof asn === "number" ? asn : Number.parseInt(String(asn ?? "").replace(/^\s*as/i, ""), 10);
   if (!Number.isInteger(value) || value <= 0) return null;
   return REGISTRY_BY_ASN.get(value) ?? null;
 }
 function registryEntryForIp(ip) {
-  const match = ipv4InRanges(ip);
-  return match ? { entry: match.entry, prefix: match.prefix } : null;
+  const address = parseIpAddress(ip);
+  if (!address) return null;
+  const match = REGISTRY_PREFIXES.find(
+    ({ prefix }) => prefix.version === address.version && (address.value & prefix.mask) === prefix.network
+  );
+  return match ? { entry: match.entry, prefix: match.prefix.cidr } : null;
 }
 var CACHE_LIMIT = 500;
 var ASN_META_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
@@ -14476,10 +15061,43 @@ var PINNED_PREFIXES = {
   ]
 };
 
+// src/lib/chatgptCloudBrowserKeys.json
+var chatgptCloudBrowserKeys_default = {
+  source: "https://chatgpt.com/.well-known/http-message-signatures-directory",
+  validUntil: "2026-12-06T00:00:00.000Z",
+  keys: [
+    {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: "P_1c4SX6fCavDcq6FRegWcVvaOKsp_aXHPEN1FcKDIA",
+      kid: "ArwjqcCqtA5oxEWkzXGC-To_0A9whHmajCHtfe8I9aY",
+      nbf: 1735689600,
+      exp: 1796947200
+    },
+    {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: "yRunWd0vahiOptu9T83zdRDqLAbd-hOKMReUMAtCaXE",
+      kid: "1tA1cac9oc3lm1H53adBipa6pb_TBTOA-mYqqyugYRI",
+      nbf: 1796082875,
+      exp: 1796774400
+    },
+    {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: "BKXcoIBE1pu6JO9D_wPr-xSGDqkhjBBG9aAeUISPd3A",
+      kid: "HbDhT6nNDWs4s37RUtI1ZWPRBvqruQvrBB1qP0Ladqg",
+      nbf: 1796342592,
+      exp: 179712e4
+    }
+  ],
+  radar: null
+};
+
 // src/lib/webBotAuth.ts
 var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 var WELL_KNOWN_SUFFIX = "/.well-known/http-message-signatures-directory";
-var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["created", "expires", "keyid", "tag", "alg"]);
+var ALLOWED_PARAMS = /* @__PURE__ */ new Set(["created", "expires", "keyid", "tag", "alg", "nonce"]);
 var LABEL_RE = /^[A-Za-z_!#$%&'*+.^_`|~0-9-]+$/;
 function isAscii(value) {
   return !/[^\x00-\x7F]/.test(value);
@@ -14868,7 +15486,12 @@ function parseInputMember(member, agentSet, sigByLabel) {
         parsed.error = `invalid_${name}`;
         return parsed;
       }
-      parsed.params[name] = Number(raw);
+      const seconds = Number(raw);
+      if (!Number.isSafeInteger(seconds)) {
+        parsed.error = "invalid_" + name;
+        return parsed;
+      }
+      parsed.params[name] = seconds;
     } else {
       const decoded = unquote3(raw);
       if (decoded === null || !isAscii(decoded)) {
@@ -15177,8 +15800,12 @@ function directoryUrlFor(agentUrl) {
   url.hash = "";
   return url.toString();
 }
-async function lookupSnapshotKey(keys, keyid, nowMs, subtle) {
+async function lookupSnapshotKey(keys, keyid, nowMs, subtle, keyIdsOnly = false) {
   const nowSec = Math.floor(nowMs / 1e3);
+  if (keyIdsOnly) {
+    const exact = sanitizeJwk(keys.find(({ kid }) => kid === keyid));
+    return exact && keyTimeValid(exact, nowSec) ? { ok: true, jwk: exact } : { ok: false, reason: exact ? "snapshot_key_outside_validity" : "key_not_in_snapshot" };
+  }
   const candidates = /* @__PURE__ */ new Map();
   for (const raw of keys) {
     const jwk = sanitizeJwk(raw);
@@ -15217,7 +15844,17 @@ async function verifyWebBotAuthRequest(opts) {
         invalidReason = policy.reason ?? "policy_failed";
         continue;
       }
+      if (parsed.coveredRaw?.some(
+        (raw) => raw.includes(";") && !/^"signature-agent";key="[A-Za-z0-9_*-]+"$/.test(raw)
+      )) {
+        invalidReason = "unsupported_covered_component_parameter";
+        continue;
+      }
       const base = buildSignatureBase(parsed, {
+        "@method": options.requestComponents?.["@method"],
+        "@path": options.requestComponents?.["@path"],
+        "@query": options.requestComponents?.["@query"],
+        "@scheme": options.requestComponents?.["@scheme"],
         "@authority": authority,
         "signature-agent": parsed.agentComponentValue
       });
@@ -15230,7 +15867,13 @@ async function verifyWebBotAuthRequest(opts) {
       let jwk = null;
       let keySource = "directory";
       if (options.snapshotKeys !== void 0) {
-        const lookup = await lookupSnapshotKey(options.snapshotKeys, keyid, nowMs, subtle);
+        const lookup = await lookupSnapshotKey(
+          options.snapshotKeys,
+          keyid,
+          nowMs,
+          subtle,
+          options.snapshotKeyIdsOnly
+        );
         if (!lookup.ok) {
           neutralReason = lookup.reason;
           continue;
@@ -15279,6 +15922,17 @@ async function verifyWebBotAuthRequest(opts) {
 }
 
 // src/lib/wbaVerifier.ts
+var chatgptEvidenceValidUntil = Date.parse(chatgptCloudBrowserKeys_default.validUntil);
+function isCurrentChatGptKey(keyId, nowMs) {
+  if (!keyId || !(nowMs < chatgptEvidenceValidUntil)) return false;
+  return chatgptCloudBrowserKeys_default.keys.some(
+    ({ kid, nbf, exp }) => keyId === kid && nbf * 1e3 <= nowMs && nowMs < exp * 1e3
+  );
+}
+var CHATGPT_CLOUD_BROWSER_ID = "openai_agent";
+var CHATGPT_CLOUD_BROWSER_NAME = "ChatGPT Cloud Browser";
+var WBA_PAGE_ATTESTATION_CONTEXT = "intel:wba-page:v1:";
+var WBA_PAGE_ATTESTATION_TTL_MS = 6e4;
 var WELL_KNOWN_SUFFIX2 = "/.well-known/http-message-signatures-directory";
 var WBA_PINNED_TRUSTED_SIGNERS = [
   {
@@ -15312,10 +15966,12 @@ var WBA_PINNED_TRUSTED_SIGNERS = [
     category: "ai_agent"
   },
   {
-    agentId: "openai_agent",
+    agentId: CHATGPT_CLOUD_BROWSER_ID,
     operator: "OpenAI",
-    directoryHosts: ["openai.com", "chatgpt.com"],
-    trustScope: "domain_well_known",
+    directoryHosts: ["chatgpt.com"],
+    canonicalAgentUri: "https://chatgpt.com",
+    trustScope: "exact_uri",
+    keys: chatgptCloudBrowserKeys_default.keys,
     category: "ai_agent"
   },
   {
@@ -15355,7 +16011,7 @@ function canonicalizeAgentUri(raw) {
   try {
     const url = new URL(raw.trim());
     if (url.protocol.toLowerCase() !== "https:") return null;
-    if (url.username || url.password || url.hash) return null;
+    if (url.username || url.password || url.hash || url.search || url.port) return null;
     url.hostname = url.hostname.toLowerCase();
     if (url.port === "443") url.port = "";
     let path2 = url.pathname.replace(/\/+$/, "");
@@ -15525,46 +16181,6 @@ function toFetchLike(hook) {
     };
   };
 }
-var NONCE_CACHE_LIMIT = 2048;
-var NONCE_TTL_UNVERIFIED_MS = 6e4;
-var NONCE_TTL_VERIFIED_MAX_MS = 36e5;
-var nonceCache = /* @__PURE__ */ new Map();
-function fnv1a(text) {
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-function signatureNonce(headers, authority) {
-  const parts = ["signature", "signature-input", "signature-agent"].map((name) => headerValues(headers, name).join("\0")).join("");
-  const combined = `${authority}${parts}`;
-  return `${fnv1a(combined).toString(36)}.${fnv1a(combined.split("").reverse().join("")).toString(36)}`;
-}
-function cachedResult(nonce, nowMs) {
-  const entry = nonceCache.get(nonce);
-  if (!entry) return null;
-  if (entry.expiresAtMs <= nowMs) {
-    nonceCache.delete(nonce);
-    return null;
-  }
-  return { ...entry.result, evidence: [...entry.result.evidence] };
-}
-function rememberResult(nonce, result, ttlMs, nowMs) {
-  for (const [key, entry] of nonceCache) {
-    if (entry.expiresAtMs <= nowMs) nonceCache.delete(key);
-  }
-  while (nonceCache.size >= NONCE_CACHE_LIMIT) {
-    const oldest = nonceCache.keys().next();
-    if (oldest.done) break;
-    nonceCache.delete(oldest.value);
-  }
-  nonceCache.set(nonce, {
-    result: { ...result, evidence: [...result.evidence] },
-    expiresAtMs: nowMs + Math.max(1, Math.min(ttlMs, NONCE_TTL_VERIFIED_MAX_MS))
-  });
-}
 function parseWbaHeaders(headers) {
   const parsed = {
     present: false,
@@ -15647,7 +16263,6 @@ async function verifyWebBotAuth(opts) {
   const headers = options.headers ?? {};
   const authority = resolveAuthority(options, headers);
   const evidence = [];
-  let nonce = "";
   const finish = (status, extra) => ({
     status,
     verified: status === "verified",
@@ -15675,18 +16290,20 @@ async function verifyWebBotAuth(opts) {
     const rawSignature = asHeaderValue(headerValues(headers, "signature"));
     const rawInput = asHeaderValue(headerValues(headers, "signature-input"));
     const rawAgent = asHeaderValue(headerValues(headers, "signature-agent"));
-    nonce = signatureNonce(headers, authority);
-    const cached = cachedResult(nonce, nowMs);
-    if (cached) return cached;
+    if ([rawSignature, rawInput, rawAgent].every((value) => value === null || value === "")) {
+      return finish("absent", { reason: "no_signature", outcome: "NEUTRAL", evidence: ["wba.absent"] });
+    }
+    const oversized = [rawSignature, rawInput, rawAgent].some(
+      (value) => typeof value === "string" && value.length > 8192
+    );
+    if (oversized) return finish("invalid", { reason: "oversized_signature_headers", outcome: "INVALID" });
     const set = parseSignatureHeadersMulti(rawSignature, rawInput, rawAgent);
     if (!set.present) {
-      const result2 = finish("absent", {
-        reason: "no_signature",
-        outcome: "NEUTRAL",
-        evidence: ["wba.absent"]
+      return finish("invalid", {
+        reason: "incomplete_signature_headers",
+        outcome: "INVALID",
+        evidence: ["wba.parse:incomplete_signature_headers"]
       });
-      rememberResult(nonce, result2, NONCE_TTL_UNVERIFIED_MS, nowMs);
-      return result2;
     }
     if (set.error) {
       const result2 = finish("invalid", {
@@ -15694,7 +16311,6 @@ async function verifyWebBotAuth(opts) {
         outcome: "INVALID",
         evidence: [`wba.parse:${set.error}`]
       });
-      rememberResult(nonce, result2, NONCE_TTL_UNVERIFIED_MS, nowMs);
       return result2;
     }
     const trust = options.trust ?? WBA_TRUSTED_SIGNERS;
@@ -15734,7 +16350,7 @@ async function verifyWebBotAuth(opts) {
         continue;
       }
       const signer = findSigner(trust, canonical);
-      if (!signer) {
+      if (!signer || signer.agentId === CHATGPT_CLOUD_BROWSER_ID && rawAgent !== '"https://chatgpt.com"') {
         unknownResult = finish("unknown_signer", {
           reason: "unknown_signer",
           outcome: "INVALID",
@@ -15777,6 +16393,15 @@ async function verifyWebBotAuth(opts) {
         continue;
       }
       const snapshot = snapshotKeysFor(signer);
+      const chatgptSnapshotExpired = trust === WBA_TRUSTED_SIGNERS && signer.agentId === CHATGPT_CLOUD_BROWSER_ID && !(nowMs < chatgptEvidenceValidUntil);
+      if (chatgptSnapshotExpired) {
+        snapshotMissResult = finish("unavailable", {
+          reason: "chatgpt_snapshot_expired",
+          outcome: "NEUTRAL",
+          evidence: ["wba.snapshot:expired"]
+        });
+        continue;
+      }
       const scope = signerScope(signer);
       const baseIdentity = {
         operator: signer.operator,
@@ -15798,10 +16423,17 @@ async function verifyWebBotAuth(opts) {
         nowMs,
         subtle,
         memberLabel: member.label ?? void 0,
+        requestComponents: {
+          "@method": options.requestMethod,
+          "@path": options.requestUrl?.pathname,
+          "@query": options.requestUrl && (options.requestUrl.search || "?"),
+          "@scheme": options.requestUrl?.protocol.slice(0, -1)
+        },
+        snapshotKeyIdsOnly: signer.agentId === CHATGPT_CLOUD_BROWSER_ID,
         keyScope: canonical,
-        // A snapshot-backed signer is verified offline; NEVER pass a fetcher to it.
+        // A snapshot-backed signer is verified offline.
         snapshotKeys: snapshot.present ? snapshot.keys : void 0,
-        fetch: toFetchLike(options.fetchDirectory),
+        fetch: snapshot.present ? void 0 : toFetchLike(options.fetchDirectory),
         cache: options.directoryCache ?? /* @__PURE__ */ new Map()
       });
       const mapped = mapStatus(outcome);
@@ -15839,14 +16471,20 @@ async function verifyWebBotAuth(opts) {
               outcome: "INVALID",
               evidence: [...baseEvidence, "wba.pinned:fail"]
             });
-            rememberResult(nonce, failed, NONCE_TTL_UNVERIFIED_MS, nowMs);
             return failed;
           }
           keySource = "pinned";
         }
+        const keyExpiry = snapshot.keys.find((key) => key.kid === keyId)?.exp;
+        const expiresAtMs = Math.min(
+          (member.params.expires ?? nowMs / 1e3) * 1e3,
+          keyExpiry === void 0 ? Infinity : keyExpiry * 1e3,
+          trust === WBA_TRUSTED_SIGNERS && signer.agentId === CHATGPT_CLOUD_BROWSER_ID ? chatgptEvidenceValidUntil : Infinity
+        );
         const verified = finish("verified", {
           ...baseIdentity,
           keySource,
+          expiresAtMs,
           reason: "signed-agent",
           identity: "signed",
           verification_method: "rfc9421",
@@ -15854,8 +16492,6 @@ async function verifyWebBotAuth(opts) {
           directoryUrl: snapshot.present ? canonical : outcome.directoryUrl ?? directoryUrlFor(member.agentUrl),
           evidence: [...baseEvidence, `wba.verified:${agentHost}`]
         });
-        const expiresMs = typeof member.params.expires === "number" ? member.params.expires * 1e3 : nowMs + NONCE_TTL_UNVERIFIED_MS;
-        rememberResult(nonce, verified, Math.min(NONCE_TTL_VERIFIED_MAX_MS, expiresMs - nowMs), nowMs);
         return verified;
       }
       failedResult = finish(mapped.status, {
@@ -15865,13 +16501,12 @@ async function verifyWebBotAuth(opts) {
         evidence: [...baseEvidence, `wba.${outcome.kind.toLowerCase()}:${mapped.reason}`]
       });
     }
-    const result = snapshotMissResult ?? unknownResult ?? failedResult ?? finish("unavailable", {
+    const result = (failedResult && failedResult.outcome === "INVALID" ? failedResult : null) ?? unknownResult ?? snapshotMissResult ?? failedResult ?? finish("unavailable", {
       reason: "unavailable",
       outcome: "NEUTRAL",
       signatureCount: set.members.length,
       evidence: ["wba.unavailable"]
     });
-    rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
     return result;
   } catch {
     const result = finish("invalid", {
@@ -15879,7 +16514,6 @@ async function verifyWebBotAuth(opts) {
       outcome: "INVALID",
       evidence: ["wba.error"]
     });
-    if (nonce) rememberResult(nonce, result, NONCE_TTL_UNVERIFIED_MS, nowMs);
     return result;
   }
 }
@@ -16394,7 +17028,7 @@ function utf8Bytes2(input) {
   for (let i = 0; i < input.length; i += 1) bytes.push(input.charCodeAt(i) & 255);
   return bytes;
 }
-function fnv1a2(bytes) {
+function fnv1a(bytes) {
   let hash = FNV_OFFSET_BASIS >>> 0;
   for (let i = 0; i < bytes.length; i += 1) {
     hash ^= bytes[i];
@@ -16405,13 +17039,13 @@ function fnv1a2(bytes) {
 function hmacFnv32(key, message) {
   const keyBytes = utf8Bytes2(key);
   const block = new Array(16).fill(0);
-  const keyDigest = fnv1a2(keyBytes);
+  const keyDigest = fnv1a(keyBytes);
   for (let i = 0; i < 4; i += 1) block[i] = keyDigest >>> i * 8 & 255;
   for (let i = 0; i < keyBytes.length; i += 1) block[i % 16] ^= keyBytes[i];
   const ipad = block.map((byte) => byte ^ 54);
   const opad = block.map((byte) => byte ^ 92);
-  const inner = fnv1a2([...ipad, ...utf8Bytes2(message)]);
-  const outer = fnv1a2([...opad, ...utf8Bytes2(inner.toString(16).padStart(8, "0"))]);
+  const inner = fnv1a([...ipad, ...utf8Bytes2(message)]);
+  const outer = fnv1a([...opad, ...utf8Bytes2(inner.toString(16).padStart(8, "0"))]);
   return outer.toString(16).padStart(8, "0");
 }
 function hmacFnv128(key, message) {
@@ -19976,7 +20610,11 @@ var AI_AUTH_DIRECTORY_TTL_MS = 60 * 60 * 1e3;
 var AI_FORWARD_DNS_TIMEOUT_MS = 1200;
 var AI_FORWARD_DNS_TTL_MS = 60 * 60 * 1e3;
 var AI_VERDICT_TABLE_MAX_ENTRIES = 1e4;
-var aiBotPrefixTable = new Map(pinnedPrefixEntries());
+var openAiCrawlerFeeds = new Map(Object.entries(openAiAllocations_default.crawlerFeeds));
+var openAiNetworkValidUntil = Date.parse(openAiAllocations_default.validUntil);
+var aiBotPrefixTable = new Map(
+  pinnedPrefixEntries().filter(([id]) => !openAiCrawlerFeeds.has(id))
+);
 var aiBotCidrLastSyncMs = 0;
 var aiBotCidrSyncInFlight = null;
 var aiBotCidrTimer = null;
@@ -20005,7 +20643,7 @@ function extractAiPrefixes(payload) {
 async function syncAiBotCidrs() {
   const next = /* @__PURE__ */ new Map();
   await Promise.all(
-    AI_BOT_CIDR_SOURCES2.map(async (source) => {
+    AI_BOT_CIDR_SOURCES2.filter(({ id }) => !openAiCrawlerFeeds.has(id)).map(async (source) => {
       const body = await fetchTextWithTimeout(
         source.url,
         AI_BOT_CIDR_TIMEOUT_MS,
@@ -20058,8 +20696,13 @@ try {
   ensureAiBotCidrSync();
 } catch {
 }
+function currentAiPrefixes(id) {
+  const bundled = openAiCrawlerFeeds.get(id);
+  if (!bundled) return aiBotPrefixTable.get(id) ?? [];
+  return Date.now() < openAiNetworkValidUntil ? bundled : [];
+}
 function matchesAiPrefixTable(ip, ids) {
-  return ids.some((id) => ipMatchesCidrList(ip, aiBotPrefixTable.get(id) ?? []));
+  return ids.some((id) => ipMatchesCidrList(ip, currentAiPrefixes(id)));
 }
 function firstHttpsUrl(text) {
   const match = /https?:\/\/[^\s",;)]+/i.exec(text);
@@ -20135,13 +20778,13 @@ function verifyPageAttestation(headers, authority, userAgent, publicIp) {
   try {
     const cookie = readRequestHeader(headers, "cookie");
     const match = /(?:^|;\s*)intel_wba=([^;]+)/.exec(cookie);
-    if (!match) return null;
+    if (!match || match[1].length > 2048 || !publicIp) return null;
     const parts = match[1].split(".");
     if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
     let signatureValid = false;
     for (const secret of VISITOR_HMAC_KEYS) {
       if (secret.length < 32) continue;
-      const expected = crypto2.createHmac("sha256", secret).update(parts[0]).digest("base64url");
+      const expected = crypto2.createHmac("sha256", secret).update(WBA_PAGE_ATTESTATION_CONTEXT + parts[0]).digest("base64url");
       if (expected.length !== parts[1].length) continue;
       try {
         const equal = crypto2.timingSafeEqual(Buffer.from(expected), Buffer.from(parts[1]));
@@ -20152,22 +20795,23 @@ function verifyPageAttestation(headers, authority, userAgent, publicIp) {
     if (!signatureValid) return null;
     const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
     const now = Date.now();
-    if (!payload.exp || payload.exp <= now || payload.exp > now + 6e4) return null;
-    if (!payload.op || !payload.agentId || payload.host !== authority) return null;
+    if (!payload.exp || !payload.checkedAtMs || !Number.isSafeInteger(payload.exp) || !Number.isSafeInteger(payload.checkedAtMs) || payload.checkedAtMs > now || payload.exp <= now || payload.exp - payload.checkedAtMs > WBA_PAGE_ATTESTATION_TTL_MS || payload.agentId === CHATGPT_CLOUD_BROWSER_ID && !isCurrentChatGptKey(payload.keyId, now)) return null;
+    if (!payload.op || !payload.agentId || !payload.signer || payload.host !== authority) return null;
     const uaHash = crypto2.createHash("sha256").update(userAgent || "").digest("hex").slice(0, 16);
     const ipHash = crypto2.createHash("sha256").update(publicIp || "").digest("hex").slice(0, 16);
     if (payload.uaHash !== uaHash || payload.ipHash !== ipHash) return null;
-    const signer = payload.op === "Manus" ? "api.manus.im" : "cursorusercontent.com";
     return {
       status: "verified",
       verified: true,
       operator: payload.op,
       agentId: payload.agentId,
-      signerHost: signer,
-      keyId: null,
+      signerHost: payload.signer,
+      keyId: payload.keyId ?? null,
       keySource: null,
-      evidence: [`Signed page-load attestation replayed within 60s (${signer})`],
-      checkedAtMs: now
+      evidence: ["Web Bot Auth carried from the signed page (" + payload.signer + ")"],
+      checkedAtMs: payload.checkedAtMs,
+      identity: "signed",
+      verification_method: "page_attestation"
     };
   } catch {
     return null;
@@ -20187,7 +20831,7 @@ async function fetchWebBotAuthDirectory(agentUrl) {
   } catch {
     return null;
   }
-  if (parsed.protocol !== "https:" || !isTrustedWbaDirectoryHost(parsed.hostname)) return null;
+  if (parsed.protocol !== "https:" || parsed.port || !isTrustedWbaDirectoryHost(parsed.hostname)) return null;
   const origin = parsed.origin;
   const nowMs = Date.now();
   const cached = aiAuthDirectoryCache.get(origin);
@@ -20197,7 +20841,8 @@ async function fetchWebBotAuthDirectory(agentUrl) {
   const body = await fetchTextWithTimeout(
     `${origin}/.well-known/http-message-signatures-directory`,
     AI_AUTH_DIRECTORY_TIMEOUT_MS,
-    "application/json"
+    "application/json",
+    64 * 1024
   );
   if (!body) return null;
   let clientName = "";
@@ -20394,7 +21039,19 @@ async function resolveAiAgentIdentity(input) {
     webBotAuth.agentUrl ? `Signature-Agent: ${webBotAuth.agentUrl}` : "",
     webBotAuth.keyId ? `keyid: ${webBotAuth.keyId}` : ""
   ].filter(Boolean) : [];
-  const directoryHint = webBotAuth.agentUrl ? await fetchWebBotAuthDirectory(webBotAuth.agentUrl) : null;
+  if (input.webBotAuth?.verified && input.webBotAuth.agentId === CHATGPT_CLOUD_BROWSER_ID) {
+    return aiAgentResult({
+      agentId: CHATGPT_CLOUD_BROWSER_ID,
+      agentName: CHATGPT_CLOUD_BROWSER_NAME + " \u2014 OpenAI",
+      operator: "OpenAI",
+      executionMode: "RFC 9421 Signed Agent",
+      verified: true,
+      confidence: "Verified",
+      evidence: signatureEvidence
+    });
+  }
+  const verifiedAgentUri = input.webBotAuth?.verified ? input.webBotAuth.agentUri : null;
+  const directoryHint = verifiedAgentUri ? await fetchWebBotAuthDirectory(verifiedAgentUri) : null;
   const directoryEvidence = directoryHint ? [
     directoryHint.clientName ? `Agent directory client_name: ${directoryHint.clientName}` : "",
     directoryHint.trigger ? `Agent trigger: ${directoryHint.trigger}` : ""
@@ -20637,11 +21294,12 @@ async function resolveAiAgentIdentity(input) {
     });
   }
   const openAiUa = /ChatGPT-User|OAI-SearchBot|GPTBot/i.test(ua);
-  if (webBotAuth.operator === "openai" || openAiUa) {
+  if (openAiUa) {
     const openAiDnsNames = await confirmedNames();
     const openAiDns = hostMatchesSuffix(openAiDnsNames, OPENAI_VERIFICATION_SUFFIXES);
-    const openAiCidr = matchesAiPrefixTable(input.publicIp, ["chatgpt-user", "gptbot", "searchbot"]);
-    const openAiRangesLoaded = (aiBotPrefixTable.get("chatgpt-user")?.length ?? 0) > 0 || (aiBotPrefixTable.get("gptbot")?.length ?? 0) > 0;
+    const feed = /chatgpt-user/i.test(ua) ? "chatgpt-user" : /oai-searchbot/i.test(ua) ? "searchbot" : "gptbot";
+    const openAiCidr = matchesAiPrefixTable(input.publicIp, [feed]);
+    const openAiRangesLoaded = currentAiPrefixes(feed).length > 0;
     const verified = webBotAuth.verified && webBotAuth.operator === "openai" || openAiDns || openAiCidr;
     if (openAiUa && !verified && (openAiRangesLoaded || openAiDnsNames.length > 0)) {
       return aiAgentResult({
@@ -21022,16 +21680,33 @@ function splitTorAddressPort(entry) {
   if (firstColon > 0 && firstColon === lastColon) return trimmed.slice(0, lastColon);
   return trimmed;
 }
-async function fetchTextWithTimeout(url, timeoutMs, accept) {
+async function fetchTextWithTimeout(url, timeoutMs, accept, maxBytes) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       signal: controller.signal,
-      headers: { accept }
+      headers: { accept },
+      ...maxBytes ? { redirect: "error" } : {}
     });
     if (!response.ok) return null;
-    return await response.text();
+    if (!maxBytes) return await response.text();
+    if (!response.body) return null;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      for (; ; ) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) return null;
+        chunks.push(value);
+      }
+      return Buffer.concat(chunks).toString("utf8");
+    } finally {
+      await reader.cancel();
+    }
   } catch {
     return null;
   } finally {
@@ -21939,18 +22614,6 @@ function hardwareOnlyMatchCorroborated(db2, candidateVisitorId, browserFamily, o
     );
   } catch {
     return false;
-  }
-}
-function persistRdapNetblockOrg(db2, asn, org) {
-  if (!asn || asn === "Unknown" || !org || org === "Unknown") return null;
-  try {
-    const prefix = normalizeAsnLabel(asn) || asn;
-    db2.prepare(
-      `INSERT OR REPLACE INTO rdap_prefix_cache (prefix, org, asn, fetched_at_ms) VALUES (?, ?, ?, ?)`
-    ).run(prefix, org, asn, Date.now());
-    return org;
-  } catch {
-    return null;
   }
 }
 function markSchemaMigration(db2, version) {
@@ -23601,6 +24264,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     );
     const edgeGeo = extractEdgeGeo(req);
     const edgeTrusted = edgeGeo.trusted === true;
+    const connectingIp = edgeTrusted ? normalizeIpCandidate(readRequestHeader(earlyRequestHeaders, "cf-connecting-ip")) : normalizeIpCandidate(req.socket?.remoteAddress || "");
+    const publicConnectingIp = connectingIp && isPublicRoutableIp(connectingIp) ? connectingIp : "";
     const verifiedBotCategory = edgeTrusted ? edgeGeo.verifiedBotCategory : "";
     let location = mergeLocationWithEdge(
       await resolveLocationWithTorFallback(extractedIp, isPublic, { edge: edgeGeo }),
@@ -24329,30 +24994,28 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         return value;
       }
     };
-    const wbaAuthority = decodeEdgeHeader("x-intel-original-authority") || String(req.headers.host || "");
+    const wbaAuthority = edgeTrusted && decodeEdgeHeader("x-intel-original-authority") || String(req.headers.host || "");
     const wbaHeaderBag = {
       ...rawRequestHeaders,
-      "signature-agent": decodeEdgeHeader("x-intel-original-signature-agent") || readRequestHeader(rawRequestHeaders, "signature-agent"),
-      "signature-input": decodeEdgeHeader("x-intel-original-signature-input") || readRequestHeader(rawRequestHeaders, "signature-input"),
-      "signature": decodeEdgeHeader("x-intel-original-signature") || readRequestHeader(rawRequestHeaders, "signature")
+      "signature-agent": edgeTrusted && decodeEdgeHeader("x-intel-original-signature-agent") || readRequestHeader(rawRequestHeaders, "signature-agent"),
+      "signature-input": edgeTrusted && decodeEdgeHeader("x-intel-original-signature-input") || readRequestHeader(rawRequestHeaders, "signature-input"),
+      "signature": edgeTrusted && decodeEdgeHeader("x-intel-original-signature") || readRequestHeader(rawRequestHeaders, "signature")
     };
     let requestWba = null;
     try {
+      const originalUrl = edgeTrusted ? decodeEdgeHeader("x-intel-original-url") : "";
       requestWba = await verifyWebBotAuth({
         headers: wbaHeaderBag,
         authority: wbaAuthority,
+        requestUrl: originalUrl ? new URL(originalUrl) : void 0,
+        requestMethod: req.method,
         trust: WBA_TRUSTED_SIGNERS
       });
     } catch {
       requestWba = null;
     }
-    const pageAttestation = requestWba && requestWba.verified ? null : verifyPageAttestation(
-      rawRequestHeaders,
-      wbaAuthority,
-      fullRequestUserAgent,
-      location.publicIp
-    );
-    const effectiveWba = requestWba && requestWba.verified ? requestWba : pageAttestation;
+    const pageAttestation = requestWba?.status === "absent" ? verifyPageAttestation(rawRequestHeaders, wbaAuthority, headerRequestUserAgent, publicConnectingIp) : null;
+    const effectiveWba = pageAttestation ?? requestWba;
     const corroboratedCdp = assessCorroboratedCdp({
       cdpBridge,
       strongCdpProof,
@@ -24454,7 +25117,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         automationTargetedTampering
       }
     });
-    const registryUaMatch = findRegistryAgent(fullRequestUserAgent);
+    const authenticatedCloudBrowser = effectiveWba?.verified === true && effectiveWba.agentId === CHATGPT_CLOUD_BROWSER_ID;
+    const registryUaMatch = authenticatedCloudBrowser ? null : findRegistryAgent(fullRequestUserAgent);
     const registryAgent = registryUaMatch ? asLocalAgent(registryUaMatch) : lookupAgent(aiAgent.agentId);
     if (registryUaMatch) {
       aiAgent = {
@@ -24773,9 +25437,9 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         /* @__PURE__ */ new Set([...securitySignals.tamperReasons || [], ...tamperingFactorReasons])
       ).slice(0, 10);
     }
-    const agentProofMethod = resolveAgentProofMethod(rawRequestHeaders);
+    const agentProofMethod = effectiveWba?.verification_method ?? "none";
     const wbaVerificationSucceeded = effectiveWba?.verified === true;
-    const wbaProofStatus = requestWba?.status ?? effectiveWba?.status ?? void 0;
+    const wbaProofStatus = effectiveWba?.status ?? void 0;
     const wbaProofFailed = isFailedWbaProof(wbaProofStatus);
     const officialIpFeedVerified = Boolean(
       aiAgent?.verified === true && aiAgent?.agentId !== "impostor-spoof" && AI_BOT_CIDR_SOURCES2.some((source) => matchesAiPrefixTable(location.publicIp, [source.id]))
@@ -24783,7 +25447,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     const officialFeedProof = officialIpFeedVerified && !wbaProofFailed;
     const edgeVerifiedProof = mapVerifiedBotCategory(verifiedBotCategory) !== null && !wbaProofFailed;
     const rfc9421SignedAgent = Boolean(
-      !wbaProofFailed && (aiAgent?.detected && (agentProofMethod === "rfc9421" || agentProofMethod === "signed_agent" || aiAgent.executionMode === "RFC 9421 Signed Agent") || wbaVerificationSucceeded || officialFeedProof || edgeVerifiedProof)
+      !wbaProofFailed && (wbaVerificationSucceeded || officialFeedProof || edgeVerifiedProof)
     );
     const claimedVerifiedBotUa = /\b(?:googlebot|googleother|gptbot|chatgpt-user|oai-searchbot|claudebot|claude-user|claude-searchbot|perplexitybot|perplexity-user|grokbot|xai-bot|meta-externalagent|meta-externalfetcher|facebookbot|muse|bingbot|duckduckbot|baiduspider|yandexbot)\b/i.test(
       fullRequestUserAgent || ""
@@ -25004,7 +25668,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       botInfo = {
         category: registryAgent?.category || "ai_agent",
         provider: aiAgent?.operator || registryAgent?.provider || effectiveBotClassification.provider || "Unknown",
-        name: botVerifierVerdict.agent_verdict || aiAgent?.agentName || registryAgent?.displayName || "Signed Agent",
+        name: (authenticatedCloudBrowser ? aiAgent.agentName : botVerifierVerdict.agent_verdict) || aiAgent?.agentName || registryAgent?.displayName || "Signed Agent",
         identity: "signed"
       };
       botType = registryAgent?.id || aiAgent?.agentId || "ai_agent";
@@ -25078,6 +25742,10 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       };
       botType = "stealth_automation";
       botVerdict = "bad";
+    }
+    const allocation = registeredOpenAiAllocation(publicConnectingIp);
+    if (allocation && hardAutomationSignals && !spoofedVerifiedBotClaim && botInfo?.identity === "unknown" && botInfo.category === "browser_automation") {
+      botInfo = { ...botInfo, provider: "OpenAI", name: "OpenAI-associated automation (Unverified)" };
     }
     if (spoofedVerifiedBotClaim) {
       const spoofEvidence = "Spoofed verified-bot identity claim (raw UA withheld)";
@@ -25542,9 +26210,9 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
     const networkOwnership = residentialIsp ? "residential_isp" : hostingDatacenter ? "hosting_datacenter" : /cellular|mobile|5g|carrier/i.test(networkTypeLabel) ? "mobile_carrier" : /enterprise|business/i.test(networkTypeLabel) ? "enterprise" : /broadband|residential|consumer/i.test(networkTypeLabel) ? "residential_isp" : "unknown";
     const tzMismatchCorroborated = timezoneMismatch && (hostingDatacenter || vpnOrRelay || rotatingProxy || isTorExit || torStatus.isRelay || Boolean(securitySignals.datacenterAsn));
     const vpnConfidence = isTorExit || torStatus.isRelay ? "high" : tzMismatchCorroborated ? "medium" : vpnOrRelay && Array.isArray(securitySignals.vpnReasons) && securitySignals.vpnReasons.length > 1 ? "medium" : vpnOrRelay ? "low" : "low";
-    const asnOrg = String(normalizeAsnLabel(location.asn) || location.org || "");
-    const cachedRdapOrg = persistRdapNetblockOrg(db, String(location.asn || ""), asnOrg);
-    const rdapNetblockOrg = typeof rawExtras.rdapNetblockOrg === "string" && rawExtras.rdapNetblockOrg ? rawExtras.rdapNetblockOrg : cachedRdapOrg;
+    const asnOrg = (edgeTrusted ? edgeGeo.organization : "") || (isMissingGeoValue(location.org) ? "" : location.org);
+    const rdapNetblockOrg = allocation?.org ?? null;
+    if (allocation) securitySignals.brandName = formatAllocationIsp(allocation, location.isp, location.asn);
     const netblockReassignmentMismatch = Boolean(
       rdapNetblockOrg && asnOrg && rdapNetblockOrg.toLowerCase() !== asnOrg.toLowerCase() && !asnOrg.toLowerCase().includes(rdapNetblockOrg.toLowerCase())
     );
@@ -25623,11 +26291,18 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         // Evidence label only — no probability language until a calibration gate passes.
         confidence_label: identityConfidenceHonest.confidence_label
       },
+      wba_status: wbaVerificationSucceeded ? "valid" : wbaProofFailed ? "invalid" : wbaProofStatus === "absent" ? "absent" : "neutral",
       server_verified: {
         browser: serverVerifiedBrowser,
         os: serverVerifiedOs,
         cf_transport: edgeTransport,
-        agent_proof_method: agentProofMethod
+        agent_proof_method: agentProofMethod,
+        ...effectiveWba?.verified ? {
+          agent_signer_host: effectiveWba.signerHost,
+          agent_signature_key_id: effectiveWba.keyId,
+          agent_signature_checked_at_ms: effectiveWba.checkedAtMs,
+          ...authenticatedCloudBrowser && chatgptCloudBrowserKeys_default.radar ? { agent_catalog: chatgptCloudBrowserKeys_default.radar } : {}
+        } : {}
       },
       client_claimed: {
         browser: browserDevice.browser,
@@ -25642,6 +26317,15 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         // Derived from the exact same verdict as the top-level / securitySignals mirrors.
         isBot: canonicalIsBot,
         bot_type: botType,
+        bot_info: botInfo,
+        aiAgent: securitySignals.aiAgent ?? null,
+        verifiedAgentId: effectiveWba?.verified ? effectiveWba.agentId : null,
+        signatureStatus: effectiveWba?.status ?? "unavailable",
+        ...effectiveWba?.verified ? {
+          signerHost: effectiveWba.signerHost,
+          signatureKeyId: effectiveWba.keyId,
+          signatureCheckedAtMs: effectiveWba.checkedAtMs
+        } : {},
         named_operator: rfc9421SignedAgent ? aiAgent?.operator || null : null,
         operator_verification_method: agentProofMethod,
         automation_environment: String(rawSecuritySignals?.automationEnvironment || "none"),
@@ -25680,6 +26364,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         bgp_asn: location.asn && location.asn !== "Unknown" ? location.asn : null,
         bgp_asn_org: asnOrg || null,
         rdap_netblock_org: rdapNetblockOrg,
+        ...allocation ? { rdap_prefix: allocation.prefix, rdap_source: allocation.source } : {},
         netblock_reassignment_mismatch: netblockReassignmentMismatch,
         vpn: vpnOrRelay,
         vpn_confidence: vpnConfidence,
@@ -25760,7 +26445,7 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       // software-rendered cloud container), otherwise "returning device".
       recognitionLabel,
       recognitionCorroborated,
-      location,
+      location: allocation ? { ...location, isp: formatAllocationIsp(allocation, location.isp, location.asn) } : location,
       // Permission-gated proximity only. The canonical envelope and this mirror share the same
       // bridge result (accuracy_m + accuracy-derived confidence); IP city is never evidence.
       ...honestProximity ? { proximity: honestProximity } : {},
@@ -25925,6 +26610,11 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
       score_0_100: riskLedger.score_0_100,
       evidence_ledger: riskLedger.evidence_ledger
     };
+    if (botInfo) {
+      res.set("X-Intel-Bot-Verdict", botInfo.name.replace(/[^\x20-\x7e]/g, "-"));
+      res.set("X-Intel-Bot-Agent", botType || "none");
+      res.set("X-Intel-Bot-Identity", botInfo.identity);
+    }
     res.json(payload);
   } catch (err) {
     console.error("Error in /api/visitor/identify:", err);
@@ -26661,9 +27351,9 @@ function restoreOriginalApiUrl(req) {
     return;
   }
   if (pathPart === "/api/index" || pathPart === "/api/index.js") {
-    const headerValue4 = req.headers["x-vercel-original-path"] || req.headers["x-original-url"] || req.headers["x-rewrite-url"] || req.headers["x-matched-path"];
-    if (headerValue4) {
-      const original = headerValue4.startsWith("http") ? new URL(headerValue4).pathname + new URL(headerValue4).search : headerValue4;
+    const headerValue3 = req.headers["x-vercel-original-path"] || req.headers["x-original-url"] || req.headers["x-rewrite-url"] || req.headers["x-matched-path"];
+    if (headerValue3) {
+      const original = headerValue3.startsWith("http") ? new URL(headerValue3).pathname + new URL(headerValue3).search : headerValue3;
       const normalized = original.startsWith("/") ? original : `/${original}`;
       const normQIdx = normalized.indexOf("?");
       const normPath = normQIdx === -1 ? normalized : normalized.slice(0, normQIdx);

@@ -180,7 +180,7 @@ export interface AutomationAxes {
   bot: 'not_detected' | 'suspected' | 'bad' | 'good' | 'ai_agent';
   bot_type: string | null;
   named_operator: string | null;
-  operator_verification_method: 'rfc9421' | 'signed_agent' | 'allowlist' | 'none';
+  operator_verification_method: 'rfc9421' | 'signed_agent' | 'page_attestation' | 'allowlist' | 'none';
   automation_environment: string;
   human_corroboration: 0 | 1;
   interaction_evidence: string[];
@@ -220,6 +220,9 @@ export interface AutomationAxes {
   verifiedAgentId?: string | null;
   /** Signature verification status (e.g. `verified` | `signed` | `none`). */
   signatureStatus?: string;
+  signerHost?: string | null;
+  signatureKeyId?: string | null;
+  signatureCheckedAtMs?: number;
 
   /* OS / platform truth carried beside the automation verdict. */
   serverVerifiedOs?: string;
@@ -249,6 +252,8 @@ export interface NetworkAxes {
   bgp_asn: string | null;
   bgp_asn_org: string | null;
   rdap_netblock_org: string | null;
+  rdap_prefix?: string;
+  rdap_source?: string;
   netblock_reassignment_mismatch: boolean;
   vpn: boolean;
   vpn_confidence: 'low' | 'medium' | 'high';
