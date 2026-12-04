@@ -134,9 +134,12 @@ import {
   type ProofTier,
 } from './src/lib/agentRegistry';
 import { PINNED_PREFIXES as REGISTRY_PINNED_PREFIXES } from './src/lib/agentFeedSnapshots';
+import chatgptEvidence from './src/lib/chatgptCloudBrowserKeys.json';
+import openAiNetworkEvidence from './src/server/network/openAiAllocations.json';
 import {
   CHATGPT_CLOUD_BROWSER_ID,
   CHATGPT_CLOUD_BROWSER_NAME,
+  isCurrentChatGptKey,
   WBA_PAGE_ATTESTATION_CONTEXT,
   WBA_PAGE_ATTESTATION_TTL_MS,
   verifyWebBotAuth,
@@ -2514,7 +2517,11 @@ const AI_FORWARD_DNS_TTL_MS = 60 * 60 * 1000;
 const AI_VERDICT_TABLE_MAX_ENTRIES = 10000;
 
 // Seeded from the registry's pinned prefixes so the first request already has verification data.
-let aiBotPrefixTable = new Map<string, string[]>(pinnedPrefixEntries());
+const openAiCrawlerFeeds = new Map<string, string[]>(Object.entries(openAiNetworkEvidence.crawlerFeeds));
+const openAiNetworkValidUntil = Date.parse(openAiNetworkEvidence.validUntil);
+let aiBotPrefixTable = new Map<string, string[]>(
+  pinnedPrefixEntries().filter(([id]) => !openAiCrawlerFeeds.has(id))
+);
 let aiBotCidrLastSyncMs = 0;
 let aiBotCidrSyncInFlight: Promise<void> | null = null;
 let aiBotCidrTimer: ReturnType<typeof setInterval> | null = null;
@@ -2550,7 +2557,7 @@ export function extractAiPrefixes(payload: unknown): string[] {
 async function syncAiBotCidrs(): Promise<void> {
   const next = new Map<string, string[]>();
   await Promise.all(
-    AI_BOT_CIDR_SOURCES.map(async (source) => {
+    AI_BOT_CIDR_SOURCES.filter(({ id }) => !openAiCrawlerFeeds.has(id)).map(async (source) => {
       const body = await fetchTextWithTimeout(
         source.url,
         AI_BOT_CIDR_TIMEOUT_MS,
@@ -2617,8 +2624,14 @@ try {
   // Started on the first request instead.
 }
 
+function currentAiPrefixes(id: string): string[] {
+  const bundled = openAiCrawlerFeeds.get(id);
+  if (!bundled) return aiBotPrefixTable.get(id) ?? [];
+  return Date.now() < openAiNetworkValidUntil ? bundled : [];
+}
+
 function matchesAiPrefixTable(ip: string, ids: AiBotCidrSourceId[]): boolean {
-  return ids.some((id) => ipMatchesCidrList(ip, aiBotPrefixTable.get(id) ?? []));
+  return ids.some((id) => ipMatchesCidrList(ip, currentAiPrefixes(id)));
 }
 
 interface WebBotAuthInfo {
@@ -2773,8 +2786,10 @@ function verifyPageAttestation(
       uaHash?: string; ipHash?: string; signer?: string; keyId?: string; checkedAtMs?: number; exp?: number;
     };
     const now = Date.now();
-    if (!payload.exp || !payload.checkedAtMs || payload.checkedAtMs > now ||
-        payload.exp <= now || payload.exp - payload.checkedAtMs !== WBA_PAGE_ATTESTATION_TTL_MS) return null;
+    if (!payload.exp || !payload.checkedAtMs || !Number.isSafeInteger(payload.exp) ||
+        !Number.isSafeInteger(payload.checkedAtMs) || payload.checkedAtMs > now ||
+        payload.exp <= now || payload.exp - payload.checkedAtMs > WBA_PAGE_ATTESTATION_TTL_MS ||
+        (payload.agentId === CHATGPT_CLOUD_BROWSER_ID && !isCurrentChatGptKey(payload.keyId, now))) return null;
     if (!payload.op || !payload.agentId || !payload.signer || payload.host !== authority) return null;
     const uaHash = crypto.createHash('sha256').update(userAgent || '').digest('hex').slice(0, 16);
     const ipHash = crypto.createHash('sha256').update(publicIp || '').digest('hex').slice(0, 16);
@@ -3515,9 +3530,7 @@ export async function resolveAiAgentIdentity(input: AiAgentResolverInput): Promi
     const openAiDns = hostMatchesSuffix(openAiDnsNames, OPENAI_VERIFICATION_SUFFIXES);
     const feed = /chatgpt-user/i.test(ua) ? 'chatgpt-user' : /oai-searchbot/i.test(ua) ? 'searchbot' : 'gptbot';
     const openAiCidr = matchesAiPrefixTable(input.publicIp, [feed]);
-    const openAiRangesLoaded =
-      (aiBotPrefixTable.get('chatgpt-user')?.length ?? 0) > 0 ||
-      (aiBotPrefixTable.get('gptbot')?.length ?? 0) > 0;
+    const openAiRangesLoaded = currentAiPrefixes(feed).length > 0;
     const verified =
       (webBotAuth.verified && webBotAuth.operator === 'openai') || openAiDns || openAiCidr;
     // An official OpenAI UA from an IP that the loaded verification sources positively exclude
@@ -12135,6 +12148,7 @@ app.post('/api/visitor/identify', identifyRateLimit, async (req, res) => {
           agent_signer_host: effectiveWba.signerHost,
           agent_signature_key_id: effectiveWba.keyId,
           agent_signature_checked_at_ms: effectiveWba.checkedAtMs,
+          ...(authenticatedCloudBrowser && chatgptEvidence.radar ? { agent_catalog: chatgptEvidence.radar } : {}),
         } : {}),
       },
       client_claimed: {

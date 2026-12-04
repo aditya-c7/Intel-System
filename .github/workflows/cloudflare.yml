@@ -23,6 +23,7 @@ jobs:
         run: |
           test -x "$CHROMIUM_PATH"
           "$CHROMIUM_PATH" --headless --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null
+      - run: node --import tsx --test scripts/check-openai-evidence.mjs
       - run: npm run lint
       - run: npm run build
       - run: node scripts/build-worker.mjs

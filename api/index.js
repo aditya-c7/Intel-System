@@ -4589,11 +4589,451 @@ var EMPTY_FEED_CACHE = Object.freeze({ entries: Object.freeze({}) });
 var openAiAllocations_default = {
   source: "https://rest.db.ripe.net/search.json?source=RIPE&inverse-attribute=org&type-filter=inet6num&type-filter=inetnum&query-string=ORG-OA1485-RIPE&flags=no-referenced",
   registrant: "ORG-OA1485-RIPE",
-  validUntil: "2027-02-01T00:00:00.000Z",
+  validUntil: "2026-12-12T00:00:00.000Z",
   prefixes: [
     "2a13:9500:1e4::/48"
   ],
-  excludedPrefixes: []
+  excludedPrefixes: [],
+  routeOrigins: {
+    "2a13:9500:1e4::/48": [
+      "13335"
+    ]
+  },
+  crawlerFeeds: {
+    gptbot: [
+      "132.196.86.0/24",
+      "172.182.202.0/25",
+      "172.182.207.0/25",
+      "20.125.66.80/28",
+      "20.171.206.0/24",
+      "20.171.207.0/24",
+      "4.227.36.0/25",
+      "52.230.152.0/24",
+      "74.7.175.128/25",
+      "74.7.227.0/25",
+      "74.7.227.128/25",
+      "74.7.228.0/25",
+      "74.7.230.0/25",
+      "74.7.241.0/25",
+      "74.7.241.128/25",
+      "74.7.242.0/25",
+      "74.7.243.128/25",
+      "74.7.244.0/25"
+    ],
+    "chatgpt-user": [
+      "104.208.184.192/28",
+      "104.210.139.192/28",
+      "104.210.139.224/28",
+      "104.210.140.16/28",
+      "104.44.128.240/28",
+      "128.85.198.32/28",
+      "13.65.138.112/28",
+      "13.67.72.16/28",
+      "13.71.2.208/28",
+      "13.76.116.80/28",
+      "13.76.32.208/28",
+      "13.78.76.112/28",
+      "13.83.167.128/28",
+      "13.83.237.176/28",
+      "132.196.82.48/28",
+      "134.138.52.128/28",
+      "134.138.52.16/28",
+      "134.138.52.64/28",
+      "134.138.52.96/28",
+      "134.138.57.176/28",
+      "134.138.57.64/28",
+      "134.138.57.80/28",
+      "134.138.58.32/28",
+      "134.149.233.80/28",
+      "134.33.102.192/28",
+      "135.116.136.160/28",
+      "135.116.84.112/28",
+      "135.119.98.112/28",
+      "135.13.64.240/28",
+      "135.220.73.208/28",
+      "135.220.73.240/28",
+      "135.233.181.16/28",
+      "135.237.131.208/28",
+      "135.237.133.48/28",
+      "137.135.191.176/28",
+      "138.91.46.96/28",
+      "145.132.136.96/28",
+      "158.158.103.32/28",
+      "158.158.5.32/28",
+      "158.158.7.32/28",
+      "168.63.252.240/28",
+      "172.132.67.96/28",
+      "172.134.248.0/28",
+      "172.134.248.16/28",
+      "172.162.248.64/28",
+      "172.170.1.80/28",
+      "172.170.225.0/28",
+      "172.170.241.80/28",
+      "172.172.206.48/28",
+      "172.175.152.224/28",
+      "172.178.140.144/28",
+      "172.178.141.112/28",
+      "172.178.141.128/28",
+      "172.183.143.224/28",
+      "172.183.222.128/28",
+      "172.192.112.208/28",
+      "172.197.160.192/28",
+      "172.197.163.32/28",
+      "172.197.202.176/28",
+      "172.197.203.16/28",
+      "172.198.161.128/28",
+      "172.198.52.224/28",
+      "172.198.52.240/28",
+      "172.198.58.176/28",
+      "172.198.78.192/28",
+      "172.198.79.112/28",
+      "172.199.137.80/28",
+      "172.202.52.96/28",
+      "172.204.18.48/28",
+      "172.204.28.224/28",
+      "172.204.29.176/28",
+      "172.204.29.192/28",
+      "172.204.96.80/28",
+      "172.205.189.192/28",
+      "172.206.38.240/28",
+      "172.207.1.32/28",
+      "172.212.172.160/28",
+      "172.212.231.112/28",
+      "172.212.231.96/28",
+      "172.215.215.32/28",
+      "191.232.238.96/28",
+      "191.233.197.0/28",
+      "191.233.199.160/28",
+      "191.234.167.144/28",
+      "191.235.99.160/28",
+      "191.237.249.64/28",
+      "20.102.212.144/28",
+      "20.113.211.112/28",
+      "20.113.225.112/28",
+      "20.118.254.192/28",
+      "20.118.254.208/28",
+      "20.118.254.224/28",
+      "20.118.254.240/28",
+      "20.125.112.224/28",
+      "20.125.144.144/28",
+      "20.15.237.208/28",
+      "20.161.75.208/28",
+      "20.165.109.32/28",
+      "20.168.7.192/28",
+      "20.169.118.16/28",
+      "20.169.73.32/28",
+      "20.169.73.64/28",
+      "20.169.78.128/28",
+      "20.169.78.160/28",
+      "20.169.78.192/28",
+      "20.169.78.48/28",
+      "20.169.78.64/28",
+      "20.169.86.224/28",
+      "20.169.86.240/28",
+      "20.17.108.192/28",
+      "20.170.184.16/28",
+      "20.170.184.32/28",
+      "20.170.184.48/28",
+      "20.170.184.64/28",
+      "20.170.184.80/28",
+      "20.172.29.32/28",
+      "20.189.206.112/28",
+      "20.192.5.176/28",
+      "20.194.1.0/28",
+      "20.195.206.224/28",
+      "20.195.206.240/28",
+      "20.196.213.160/28",
+      "20.196.92.176/28",
+      "20.197.251.144/28",
+      "20.199.211.160/28",
+      "20.199.242.0/28",
+      "20.199.243.192/28",
+      "20.200.212.240/28",
+      "20.203.190.208/28",
+      "20.204.112.64/28",
+      "20.206.101.192/28",
+      "20.206.103.80/28",
+      "20.208.196.80/28",
+      "20.210.211.192/28",
+      "20.212.62.208/28",
+      "20.215.187.208/28",
+      "20.215.219.128/28",
+      "20.215.219.160/28",
+      "20.215.219.208/28",
+      "20.218.30.240/28",
+      "20.218.31.128/28",
+      "20.218.47.192/28",
+      "20.218.47.208/28",
+      "20.218.47.224/28",
+      "20.218.47.240/28",
+      "20.219.161.192/28",
+      "20.219.184.96/28",
+      "20.219.29.208/28",
+      "20.219.30.112/28",
+      "20.219.71.192/28",
+      "20.221.78.80/28",
+      "20.222.28.96/28",
+      "20.222.36.192/28",
+      "20.222.59.224/28",
+      "20.226.108.176/28",
+      "20.227.140.32/28",
+      "20.228.106.176/28",
+      "20.235.167.48/28",
+      "20.235.87.224/28",
+      "20.24.18.144/28",
+      "20.24.189.176/28",
+      "20.249.63.208/28",
+      "20.250.136.64/28",
+      "20.250.6.128/28",
+      "20.254.201.208/28",
+      "20.41.226.160/28",
+      "20.45.178.144/28",
+      "20.52.118.0/28",
+      "20.55.229.144/28",
+      "20.56.38.160/28",
+      "20.57.199.192/28",
+      "20.59.229.32/28",
+      "20.63.180.96/28",
+      "20.63.221.64/28",
+      "20.65.156.80/28",
+      "20.65.170.144/28",
+      "20.68.151.224/28",
+      "20.70.48.32/28",
+      "20.78.100.240/28",
+      "20.78.130.48/28",
+      "20.78.132.48/28",
+      "20.78.197.96/28",
+      "20.80.77.144/28",
+      "20.83.243.176/28",
+      "20.83.39.160/28",
+      "20.89.220.64/28",
+      "20.98.18.80/28",
+      "23.101.217.176/28",
+      "23.102.140.144/28",
+      "23.102.141.32/28",
+      "23.98.142.176/28",
+      "23.98.186.176/28",
+      "23.98.186.192/28",
+      "23.98.186.64/28",
+      "23.98.186.96/28",
+      "4.151.119.48/28",
+      "4.151.71.176/28",
+      "4.184.61.192/28",
+      "4.189.118.208/28",
+      "4.189.119.48/28",
+      "4.193.45.192/28",
+      "4.197.115.112/28",
+      "4.197.22.112/28",
+      "4.197.64.0/28",
+      "4.197.64.16/28",
+      "4.197.64.48/28",
+      "4.197.64.64/28",
+      "4.201.102.32/28",
+      "4.201.102.48/28",
+      "4.201.102.96/28",
+      "4.201.232.64/28",
+      "4.201.52.48/28",
+      "4.201.58.144/28",
+      "4.201.67.144/28",
+      "4.201.67.32/28",
+      "4.205.128.176/28",
+      "4.205.27.128/28",
+      "4.218.24.64/28",
+      "4.226.200.16/28",
+      "4.226.226.32/28",
+      "4.228.101.112/28",
+      "4.232.94.208/28",
+      "40.116.73.208/28",
+      "40.119.36.240/28",
+      "40.124.155.160/28",
+      "40.124.161.0/28",
+      "40.124.164.32/28",
+      "40.124.218.208/28",
+      "40.124.218.224/28",
+      "40.124.227.208/28",
+      "40.124.234.176/28",
+      "40.124.249.160/28",
+      "40.124.249.176/28",
+      "40.67.164.144/28",
+      "40.74.200.208/28",
+      "40.74.202.80/28",
+      "40.81.234.144/28",
+      "40.81.67.96/28",
+      "40.84.221.208/28",
+      "40.84.221.224/28",
+      "48.210.238.0/28",
+      "48.215.128.176/28",
+      "48.215.128.192/28",
+      "48.221.184.80/28",
+      "48.221.184.96/28",
+      "48.221.40.176/28",
+      "51.107.73.176/28",
+      "51.116.2.80/28",
+      "51.116.221.96/28",
+      "51.142.84.16/28",
+      "51.57.0.96/28",
+      "51.57.158.112/28",
+      "51.57.158.128/28",
+      "51.57.158.144/28",
+      "51.57.158.96/28",
+      "51.57.163.16/28",
+      "51.57.163.32/28",
+      "51.59.24.64/28",
+      "51.59.24.80/28",
+      "51.59.48.80/28",
+      "51.8.155.112/28",
+      "51.8.155.48/28",
+      "52.141.1.0/28",
+      "52.141.1.208/28",
+      "52.141.20.16/28",
+      "52.147.52.144/28",
+      "52.148.129.32/28",
+      "52.148.4.16/28",
+      "52.156.77.144/28",
+      "52.159.227.32/28",
+      "52.159.249.96/28",
+      "52.161.49.96/28",
+      "52.165.212.48/28",
+      "52.172.129.160/28",
+      "52.173.219.112/28",
+      "52.173.219.96/28",
+      "52.173.221.16/28",
+      "52.173.221.176/28",
+      "52.173.221.208/28",
+      "52.173.234.16/28",
+      "52.173.234.80/28",
+      "52.173.235.0/28",
+      "52.176.139.64/28",
+      "52.183.217.240/28",
+      "52.190.137.144/28",
+      "52.190.137.16/28",
+      "52.190.139.48/28",
+      "52.190.142.64/28",
+      "52.190.190.16/28",
+      "52.190.251.112/28",
+      "52.225.75.208/28",
+      "52.231.30.48/28",
+      "52.231.34.176/28",
+      "52.231.39.144/28",
+      "52.231.50.64/28",
+      "52.236.94.144/28",
+      "52.241.146.208/28",
+      "52.242.132.224/28",
+      "52.242.132.240/28",
+      "52.248.46.224/28",
+      "52.253.140.64/28",
+      "52.255.109.144/28",
+      "52.255.109.80/28",
+      "52.255.109.96/28",
+      "52.255.111.0/28",
+      "52.255.111.80/28",
+      "57.153.213.64/28",
+      "57.154.174.112/28",
+      "57.154.175.0/28",
+      "57.154.187.32/28",
+      "68.154.28.96/28",
+      "68.220.57.64/28",
+      "68.221.180.96/28",
+      "68.221.77.176/28",
+      "70.153.189.192/28",
+      "70.153.32.16/28",
+      "70.153.32.32/28",
+      "70.153.87.224/28",
+      "70.156.152.96/28",
+      "74.152.51.224/28",
+      "74.152.65.144/28",
+      "74.152.67.176/28",
+      "74.159.127.128/28",
+      "74.159.51.96/28",
+      "74.159.8.16/28",
+      "74.161.200.96/28",
+      "74.224.217.64/28",
+      "74.226.253.160/28",
+      "74.248.37.160/28",
+      "74.7.104.240/28",
+      "74.7.108.96/28",
+      "74.7.35.112/28",
+      "74.7.35.48/28",
+      "74.7.36.128/28",
+      "74.7.36.144/28",
+      "74.7.36.224/28",
+      "74.7.36.64/28",
+      "74.7.36.80/28",
+      "74.7.36.96/28",
+      "85.211.128.16/28",
+      "85.211.128.32/28",
+      "9.129.0.0/16",
+      "9.160.107.112/28",
+      "9.160.107.48/28",
+      "9.160.128.16/28",
+      "9.160.128.64/28",
+      "9.160.163.128/28",
+      "9.160.34.144/28",
+      "9.160.36.16/28",
+      "9.160.96.16/28",
+      "9.163.101.48/28",
+      "9.205.128.32/28",
+      "9.205.128.48/28",
+      "9.205.25.128/28",
+      "9.205.30.128/28",
+      "9.205.30.144/28",
+      "9.205.30.176/28",
+      "9.205.8.48/28",
+      "9.205.8.64/28",
+      "9.205.93.224/28",
+      "9.205.93.240/28",
+      "9.205.94.0/28",
+      "9.205.94.144/28",
+      "9.223.181.208/28",
+      "9.234.96.192/28",
+      "9.234.97.96/28"
+    ],
+    searchbot: [
+      "104.210.140.128/28",
+      "13.66.216.176/28",
+      "135.234.64.0/24",
+      "172.182.193.224/28",
+      "172.182.193.80/28",
+      "172.182.194.144/28",
+      "172.182.194.32/28",
+      "172.182.195.48/28",
+      "172.182.209.208/28",
+      "172.182.211.192/28",
+      "172.182.213.192/28",
+      "172.182.224.0/28",
+      "172.203.190.112/28",
+      "172.203.190.128/28",
+      "172.203.190.80/28",
+      "20.14.99.96/28",
+      "20.168.18.32/28",
+      "20.169.6.224/28",
+      "20.169.7.48/28",
+      "20.169.77.0/25",
+      "20.171.123.64/28",
+      "20.171.53.224/28",
+      "20.25.151.224/28",
+      "20.42.10.176/28",
+      "23.102.145.48/28",
+      "4.227.36.0/25",
+      "40.67.175.0/25",
+      "40.90.214.16/28",
+      "51.8.102.0/24",
+      "74.7.175.128/25",
+      "74.7.228.0/25",
+      "74.7.228.128/25",
+      "74.7.229.0/25",
+      "74.7.229.128/25",
+      "74.7.230.0/25",
+      "74.7.241.128/25",
+      "74.7.242.128/25",
+      "74.7.243.0/25",
+      "74.7.244.0/25"
+    ],
+    "openai-adsbot": [
+      "130.131.229.128/25",
+      "20.168.90.128/25"
+    ]
+  }
 };
 
 // src/server/network/asnRegistry.json
@@ -14624,6 +15064,7 @@ var PINNED_PREFIXES = {
 // src/lib/chatgptCloudBrowserKeys.json
 var chatgptCloudBrowserKeys_default = {
   source: "https://chatgpt.com/.well-known/http-message-signatures-directory",
+  validUntil: "2026-12-06T00:00:00.000Z",
   keys: [
     {
       kty: "OKP",
@@ -14631,7 +15072,7 @@ var chatgptCloudBrowserKeys_default = {
       x: "P_1c4SX6fCavDcq6FRegWcVvaOKsp_aXHPEN1FcKDIA",
       kid: "ArwjqcCqtA5oxEWkzXGC-To_0A9whHmajCHtfe8I9aY",
       nbf: 1735689600,
-      exp: 1796959640
+      exp: 1796947200
     },
     {
       kty: "OKP",
@@ -14639,7 +15080,7 @@ var chatgptCloudBrowserKeys_default = {
       x: "yRunWd0vahiOptu9T83zdRDqLAbd-hOKMReUMAtCaXE",
       kid: "1tA1cac9oc3lm1H53adBipa6pb_TBTOA-mYqqyugYRI",
       nbf: 1796082875,
-      exp: 1796860475
+      exp: 1796774400
     },
     {
       kty: "OKP",
@@ -14647,9 +15088,10 @@ var chatgptCloudBrowserKeys_default = {
       x: "BKXcoIBE1pu6JO9D_wPr-xSGDqkhjBBG9aAeUISPd3A",
       kid: "HbDhT6nNDWs4s37RUtI1ZWPRBvqruQvrBB1qP0Ladqg",
       nbf: 1796342592,
-      exp: 1797120192
+      exp: 179712e4
     }
-  ]
+  ],
+  radar: null
 };
 
 // src/lib/webBotAuth.ts
@@ -15480,6 +15922,13 @@ async function verifyWebBotAuthRequest(opts) {
 }
 
 // src/lib/wbaVerifier.ts
+var chatgptEvidenceValidUntil = Date.parse(chatgptCloudBrowserKeys_default.validUntil);
+function isCurrentChatGptKey(keyId, nowMs) {
+  if (!keyId || !(nowMs < chatgptEvidenceValidUntil)) return false;
+  return chatgptCloudBrowserKeys_default.keys.some(
+    ({ kid, nbf, exp }) => keyId === kid && nbf * 1e3 <= nowMs && nowMs < exp * 1e3
+  );
+}
 var CHATGPT_CLOUD_BROWSER_ID = "openai_agent";
 var CHATGPT_CLOUD_BROWSER_NAME = "ChatGPT Cloud Browser";
 var WBA_PAGE_ATTESTATION_CONTEXT = "intel:wba-page:v1:";
@@ -15944,6 +16393,15 @@ async function verifyWebBotAuth(opts) {
         continue;
       }
       const snapshot = snapshotKeysFor(signer);
+      const chatgptSnapshotExpired = trust === WBA_TRUSTED_SIGNERS && signer.agentId === CHATGPT_CLOUD_BROWSER_ID && !(nowMs < chatgptEvidenceValidUntil);
+      if (chatgptSnapshotExpired) {
+        snapshotMissResult = finish("unavailable", {
+          reason: "chatgpt_snapshot_expired",
+          outcome: "NEUTRAL",
+          evidence: ["wba.snapshot:expired"]
+        });
+        continue;
+      }
       const scope = signerScope(signer);
       const baseIdentity = {
         operator: signer.operator,
@@ -16017,9 +16475,16 @@ async function verifyWebBotAuth(opts) {
           }
           keySource = "pinned";
         }
+        const keyExpiry = snapshot.keys.find((key) => key.kid === keyId)?.exp;
+        const expiresAtMs = Math.min(
+          (member.params.expires ?? nowMs / 1e3) * 1e3,
+          keyExpiry === void 0 ? Infinity : keyExpiry * 1e3,
+          trust === WBA_TRUSTED_SIGNERS && signer.agentId === CHATGPT_CLOUD_BROWSER_ID ? chatgptEvidenceValidUntil : Infinity
+        );
         const verified = finish("verified", {
           ...baseIdentity,
           keySource,
+          expiresAtMs,
           reason: "signed-agent",
           identity: "signed",
           verification_method: "rfc9421",
@@ -20145,7 +20610,11 @@ var AI_AUTH_DIRECTORY_TTL_MS = 60 * 60 * 1e3;
 var AI_FORWARD_DNS_TIMEOUT_MS = 1200;
 var AI_FORWARD_DNS_TTL_MS = 60 * 60 * 1e3;
 var AI_VERDICT_TABLE_MAX_ENTRIES = 1e4;
-var aiBotPrefixTable = new Map(pinnedPrefixEntries());
+var openAiCrawlerFeeds = new Map(Object.entries(openAiAllocations_default.crawlerFeeds));
+var openAiNetworkValidUntil = Date.parse(openAiAllocations_default.validUntil);
+var aiBotPrefixTable = new Map(
+  pinnedPrefixEntries().filter(([id]) => !openAiCrawlerFeeds.has(id))
+);
 var aiBotCidrLastSyncMs = 0;
 var aiBotCidrSyncInFlight = null;
 var aiBotCidrTimer = null;
@@ -20174,7 +20643,7 @@ function extractAiPrefixes(payload) {
 async function syncAiBotCidrs() {
   const next = /* @__PURE__ */ new Map();
   await Promise.all(
-    AI_BOT_CIDR_SOURCES2.map(async (source) => {
+    AI_BOT_CIDR_SOURCES2.filter(({ id }) => !openAiCrawlerFeeds.has(id)).map(async (source) => {
       const body = await fetchTextWithTimeout(
         source.url,
         AI_BOT_CIDR_TIMEOUT_MS,
@@ -20227,8 +20696,13 @@ try {
   ensureAiBotCidrSync();
 } catch {
 }
+function currentAiPrefixes(id) {
+  const bundled = openAiCrawlerFeeds.get(id);
+  if (!bundled) return aiBotPrefixTable.get(id) ?? [];
+  return Date.now() < openAiNetworkValidUntil ? bundled : [];
+}
 function matchesAiPrefixTable(ip, ids) {
-  return ids.some((id) => ipMatchesCidrList(ip, aiBotPrefixTable.get(id) ?? []));
+  return ids.some((id) => ipMatchesCidrList(ip, currentAiPrefixes(id)));
 }
 function firstHttpsUrl(text) {
   const match = /https?:\/\/[^\s",;)]+/i.exec(text);
@@ -20321,7 +20795,7 @@ function verifyPageAttestation(headers, authority, userAgent, publicIp) {
     if (!signatureValid) return null;
     const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
     const now = Date.now();
-    if (!payload.exp || !payload.checkedAtMs || payload.checkedAtMs > now || payload.exp <= now || payload.exp - payload.checkedAtMs !== WBA_PAGE_ATTESTATION_TTL_MS) return null;
+    if (!payload.exp || !payload.checkedAtMs || !Number.isSafeInteger(payload.exp) || !Number.isSafeInteger(payload.checkedAtMs) || payload.checkedAtMs > now || payload.exp <= now || payload.exp - payload.checkedAtMs > WBA_PAGE_ATTESTATION_TTL_MS || payload.agentId === CHATGPT_CLOUD_BROWSER_ID && !isCurrentChatGptKey(payload.keyId, now)) return null;
     if (!payload.op || !payload.agentId || !payload.signer || payload.host !== authority) return null;
     const uaHash = crypto2.createHash("sha256").update(userAgent || "").digest("hex").slice(0, 16);
     const ipHash = crypto2.createHash("sha256").update(publicIp || "").digest("hex").slice(0, 16);
@@ -20825,7 +21299,7 @@ async function resolveAiAgentIdentity(input) {
     const openAiDns = hostMatchesSuffix(openAiDnsNames, OPENAI_VERIFICATION_SUFFIXES);
     const feed = /chatgpt-user/i.test(ua) ? "chatgpt-user" : /oai-searchbot/i.test(ua) ? "searchbot" : "gptbot";
     const openAiCidr = matchesAiPrefixTable(input.publicIp, [feed]);
-    const openAiRangesLoaded = (aiBotPrefixTable.get("chatgpt-user")?.length ?? 0) > 0 || (aiBotPrefixTable.get("gptbot")?.length ?? 0) > 0;
+    const openAiRangesLoaded = currentAiPrefixes(feed).length > 0;
     const verified = webBotAuth.verified && webBotAuth.operator === "openai" || openAiDns || openAiCidr;
     if (openAiUa && !verified && (openAiRangesLoaded || openAiDnsNames.length > 0)) {
       return aiAgentResult({
@@ -25826,7 +26300,8 @@ app.post("/api/visitor/identify", identifyRateLimit, async (req, res) => {
         ...effectiveWba?.verified ? {
           agent_signer_host: effectiveWba.signerHost,
           agent_signature_key_id: effectiveWba.keyId,
-          agent_signature_checked_at_ms: effectiveWba.checkedAtMs
+          agent_signature_checked_at_ms: effectiveWba.checkedAtMs,
+          ...authenticatedCloudBrowser && chatgptCloudBrowserKeys_default.radar ? { agent_catalog: chatgptCloudBrowserKeys_default.radar } : {}
         } : {}
       },
       client_claimed: {

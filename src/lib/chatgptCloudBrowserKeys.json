@@ -1,5 +1,6 @@
 {
   "source": "https://chatgpt.com/.well-known/http-message-signatures-directory",
+  "validUntil": "2026-12-06T00:00:00.000Z",
   "keys": [
     {
       "kty": "OKP",
@@ -7,7 +8,7 @@
       "x": "P_1c4SX6fCavDcq6FRegWcVvaOKsp_aXHPEN1FcKDIA",
       "kid": "ArwjqcCqtA5oxEWkzXGC-To_0A9whHmajCHtfe8I9aY",
       "nbf": 1735689600,
-      "exp": 1796959640
+      "exp": 1796947200
     },
     {
       "kty": "OKP",
@@ -15,7 +16,7 @@
       "x": "yRunWd0vahiOptu9T83zdRDqLAbd-hOKMReUMAtCaXE",
       "kid": "1tA1cac9oc3lm1H53adBipa6pb_TBTOA-mYqqyugYRI",
       "nbf": 1796082875,
-      "exp": 1796860475
+      "exp": 1796774400
     },
     {
       "kty": "OKP",
@@ -23,7 +24,8 @@
       "x": "BKXcoIBE1pu6JO9D_wPr-xSGDqkhjBBG9aAeUISPd3A",
       "kid": "HbDhT6nNDWs4s37RUtI1ZWPRBvqruQvrBB1qP0Ladqg",
       "nbf": 1796342592,
-      "exp": 1797120192
+      "exp": 1797120000
     }
-  ]
+  ],
+  "radar": null
 }

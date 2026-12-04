@@ -109,6 +109,7 @@ export interface WbaVerification {
   keySource: 'pinned' | 'directory' | null;
   evidence: string[];
   checkedAtMs: number;
+  expiresAtMs?: number;
   /* --- additive, non-escalating proof fields for server consumers --- */
   /** Proof reason: `signed-agent` / `verified-agent` / `no_signature` / `<tri-state reason>`. */
   reason?: string | null;
@@ -184,6 +185,15 @@ export interface WbaVerifyOptions {
  * Optional trusted-key refresh flag. Readable by callers but defaults off; this change never
  * fetches a trusted key, so the value is intentionally inert.
  */
+const chatgptEvidenceValidUntil = Date.parse(cloudBrowserKeys.validUntil);
+
+export function isCurrentChatGptKey(keyId: string | undefined, nowMs: number): boolean {
+  if (!keyId || !(nowMs < chatgptEvidenceValidUntil)) return false;
+  return cloudBrowserKeys.keys.some(({ kid, nbf, exp }) =>
+    keyId === kid && nbf * 1000 <= nowMs && nowMs < exp * 1000
+  );
+}
+
 export const CHATGPT_CLOUD_BROWSER_ID = 'openai_agent';
 export const CHATGPT_CLOUD_BROWSER_NAME = 'ChatGPT Cloud Browser';
 export const WBA_PAGE_ATTESTATION_CONTEXT = 'intel:wba-page:v1:';
@@ -787,6 +797,17 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
       }
 
       const snapshot = snapshotKeysFor(signer);
+      // Custom trust sets are caller-owned (including deterministic test fixtures).
+      const chatgptSnapshotExpired = trust === WBA_TRUSTED_SIGNERS &&
+        signer.agentId === CHATGPT_CLOUD_BROWSER_ID && !(nowMs < chatgptEvidenceValidUntil);
+      if (chatgptSnapshotExpired) {
+        snapshotMissResult = finish('unavailable', {
+          reason: 'chatgpt_snapshot_expired',
+          outcome: 'NEUTRAL',
+          evidence: ['wba.snapshot:expired'],
+        });
+        continue;
+      }
       const scope = signerScope(signer);
       const baseIdentity: Partial<WbaVerification> = {
         operator: signer.operator,
@@ -868,9 +889,18 @@ export async function verifyWebBotAuth(opts: WbaVerifyOptions): Promise<WbaVerif
           keySource = 'pinned';
         }
 
+        const keyExpiry = snapshot.keys.find((key) => key.kid === keyId)?.exp;
+        const expiresAtMs = Math.min(
+          (member.params.expires ?? nowMs / 1000) * 1000,
+          keyExpiry === undefined ? Infinity : keyExpiry * 1000,
+          trust === WBA_TRUSTED_SIGNERS && signer.agentId === CHATGPT_CLOUD_BROWSER_ID
+            ? chatgptEvidenceValidUntil
+            : Infinity
+        );
         const verified: WbaVerification = finish('verified', {
           ...baseIdentity,
           keySource,
+          expiresAtMs,
           reason: 'signed-agent',
           identity: 'signed',
           verification_method: 'rfc9421',

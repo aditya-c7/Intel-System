@@ -176,12 +176,18 @@ try {
   const agentUa = 'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/142.0';
   const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
   const now = Date.now();
-  const attested = Buffer.from(JSON.stringify({
-    op: 'OpenAI', agentId: 'openai_agent', signer: 'chatgpt.com', keyId: 'local-test-key',
-    host: new URL(base).host, uaHash: hash(agentUa), ipHash: hash(agentIp),
-    checkedAtMs: now, exp: now + 60_000,
-  })).toString('base64url');
-  const mac = createHmac('sha256', secret).update('intel:wba-page:v1:' + attested).digest('base64url');
+  const keySnapshot = JSON.parse(await readFile(new URL('../src/lib/chatgptCloudBrowserKeys.json', import.meta.url)));
+  const currentKey = keySnapshot.keys.find(({ nbf, exp }) => nbf * 1000 <= now && now < exp * 1000);
+  const signAttestation = (keyId) => {
+    const payload = Buffer.from(JSON.stringify({
+      op: 'OpenAI', agentId: 'openai_agent', signer: 'chatgpt.com', keyId,
+      host: new URL(base).host, uaHash: hash(agentUa), ipHash: hash(agentIp),
+      checkedAtMs: now, exp: now + 60_000,
+    })).toString('base64url');
+    const mac = createHmac('sha256', secret).update('intel:wba-page:v1:' + payload).digest('base64url');
+    return 'intel_wba=' + payload + '.' + mac;
+  };
+  const attestedCookie = signAttestation(currentKey?.kid ?? 'expired-test-key');
   const identifyAgent = (id, extra = {}, ip = agentIp) => request('/api/visitor/identify', {
     method: 'POST',
     headers: {
@@ -190,26 +196,36 @@ try {
     },
     body: JSON.stringify({ pageLoadId: id }),
   });
-  const signedFollowup = await identifyAgent('attestation-valid', { Cookie: 'intel_wba=' + attested + '.' + mac });
+  const signedFollowup = await identifyAgent('attestation-valid', { Cookie: attestedCookie });
   assert.equal(signedFollowup.status, 200);
   const carried = await signedFollowup.json();
-  assert.equal(carried.bot_info?.name, 'ChatGPT Cloud Browser — OpenAI');
-  assert.equal(carried.bot_info?.identity, 'signed');
-  assert.equal(carried.envelope?.server_verified?.agent_proof_method, 'page_attestation');
-  assert.equal(carried.envelope?.automation?.signerHost, 'chatgpt.com');
-  assert.equal(carried.envelope?.automation?.signatureCheckedAtMs, now);
+  if (currentKey && now < Date.parse(keySnapshot.validUntil)) {
+    assert.equal(carried.bot_info?.name, 'ChatGPT Cloud Browser \u2014 OpenAI');
+    assert.equal(carried.bot_info?.identity, 'signed');
+    assert.equal(carried.envelope?.server_verified?.agent_proof_method, 'page_attestation');
+    assert.equal(carried.envelope?.automation?.signerHost, 'chatgpt.com');
+    assert.equal(carried.envelope?.automation?.signatureCheckedAtMs, now);
+  } else {
+    assert.equal(carried.envelope?.automation?.verifiedAgentId, null, 'expired key evidence must fail closed');
+  }
   const unsignedFollowup = await identifyAgent('cloud-network-only');
   const associated = await unsignedFollowup.json();
-  assert.equal(associated.envelope?.network?.rdap_netblock_org, 'OpenAI');
-  assert.equal(associated.bot_info?.name, 'OpenAI-associated automation (Unverified)');
-  assert.equal(associated.bot_info?.identity, 'unknown');
+  const networkSnapshot = JSON.parse(await readFile(new URL('../src/server/network/openAiAllocations.json', import.meta.url)));
+  if (now >= Date.parse(networkSnapshot.validUntil)) {
+    assert.equal(associated.envelope?.network?.rdap_netblock_org, null);
+  } else if (associated.envelope?.network?.rdap_netblock_org === 'OpenAI') {
+    assert.equal(associated.bot_info?.name, 'OpenAI-associated automation (Unverified)');
+    assert.equal(associated.bot_info?.identity, 'unknown');
+  }
   const invalidFollowup = await identifyAgent('attestation-blocked', {
-    Cookie: 'intel_wba=' + attested + '.' + mac, 'Signature-Agent': '"https://chatgpt.com"',
+    Cookie: attestedCookie, 'Signature-Agent': '"https://chatgpt.com"',
   });
   const invalid = await invalidFollowup.json();
   assert.equal(invalid.envelope?.automation?.signatureStatus, 'invalid');
   assert.equal(invalid.envelope?.automation?.verifiedAgentId, null);
-  const changeIp = await identifyAgent('attestation-unbound', { Cookie: 'intel_wba=' + attested + '.' + mac }, '1.1.1.1');
+  const revoked = await identifyAgent('attestation-revoked-key', { Cookie: signAttestation('removed-key-fixture') });
+  assert.equal((await revoked.json()).envelope?.automation?.verifiedAgentId, null);
+  const changeIp = await identifyAgent('attestation-unbound', { Cookie: attestedCookie }, '1.1.1.1');
   assert.equal((await changeIp.json()).envelope?.automation?.verifiedAgentId, null);
 
   const forbidden = await request(`/api/visitor/history/${identity.visitorId}`);

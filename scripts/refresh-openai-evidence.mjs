@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
-import { isIP } from 'node:net';
+import { rename, rm, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseCidr, parseFeed, parseIpAddress } from '../src/lib/officialBotFeeds.ts';
 
 const signer = 'https://chatgpt.com';
 const directory = new URL('/.well-known/http-message-signatures-directory', signer);
@@ -15,11 +17,19 @@ ripeSearch.search = new URLSearchParams([
   ['flags', 'no-referenced'],
 ]).toString();
 const day = 86_400_000;
-const now = Date.now();
+const radarUrl = 'https://api.cloudflare.com/client/v4/radar/bots/chatgpt-agent';
+const crawlerIds = ['gptbot', 'chatgpt-user', 'searchbot', 'openai-adsbot'];
+export const evidenceFiles = [
+  'src/lib/chatgptCloudBrowserKeys.json',
+  'src/server/network/openAiAllocations.json',
+];
 
-async function json(url, allowNoRipeEntries = false) {
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json, application/rdap+json' },
+async function json(url, { allowNoRipeEntries = false, token, fetcher = fetch } = {}) {
+  const response = await fetcher(url, {
+    headers: {
+      Accept: 'application/json, application/rdap+json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+    },
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
@@ -46,9 +56,9 @@ async function json(url, allowNoRipeEntries = false) {
   throw new Error('Unexpected RIPE search response');
 }
 
-function parseKeys(body) {
-  if (body.signature_agent !== signer || !Array.isArray(body.keys) ||
-      body.keys.length === 0 || body.keys.length > 16) {
+export function parseKeys(body, now) {
+  if (body?.signature_agent !== signer || body.purpose !== 'ai' ||
+      !Array.isArray(body.keys) || body.keys.length > 16) {
     throw new Error('Invalid ChatGPT key directory');
   }
   const ids = new Set();
@@ -63,19 +73,29 @@ function parseKeys(body) {
     const thumbprint = createHash('sha256').update(JSON.stringify({ crv, kty, x })).digest('base64url');
     if (thumbprint !== kid || ids.has(kid)) throw new Error('Invalid or duplicate ChatGPT key ID');
     ids.add(kid);
-    if (exp * 1000 > now) keys.push({ kty, crv, x, kid, nbf, exp });
+    if (exp * 1000 > now) {
+      // Reserve exact expirations for near-term keys. For longer-lived keys use a
+      // conservative UTC-day boundary so a sliding upstream expiry does not redeploy
+      // on each poll. Never round up and never change the upstream activation time.
+      const expiry = exp * 1000 - now > 3 * day ? Math.floor(exp / 86_400) * 86_400 : exp;
+      keys.push({ kty, crv, x, kid, nbf, exp: expiry > nbf ? expiry : exp });
+    }
   }
-  if (!keys.some(({ nbf }) => nbf * 1000 <= now)) throw new Error('No currently valid ChatGPT key');
-  return { source: directory.href, keys: keys.sort((a, b) => a.nbf - b.nbf || a.kid.localeCompare(b.kid)) };
+  return { source: directory.href, validUntil: freshnessDeadline(now, 2), keys: keys.sort((a, b) => a.nbf - b.nbf || a.kid.localeCompare(b.kid)) };
+}
+
+function freshnessDeadline(now, days) {
+  return new Date((Math.floor(now / day) + days) * day).toISOString();
 }
 
 function ipv4Value(ip) {
-  if (isIP(ip) !== 4) throw new Error('Invalid IPv4 in RIPE data');
-  return ip.split('.').reduce((value, part) => value * 256 + Number(part), 0);
+  const address = parseIpAddress(ip);
+  if (address?.version !== 4) throw new Error('Invalid IPv4 in RIPE data');
+  return Number(address.value);
 }
 
 function asCidr(range) {
-  if (range.includes(':') && /^([0-9a-f:]+)\/\d{1,3}$/i.test(range)) return range;
+  if (range.includes(':') && parseCidr(range, 6)) return range;
   const match = /^([\d.]+) - ([\d.]+)$/.exec(range);
   if (match) {
     const start = ipv4Value(match[1]);
@@ -87,13 +107,14 @@ function asCidr(range) {
   throw new Error('Unrecognized or unaligned RIPE allocation');
 }
 
-async function registeredAllocations(body) {
+async function registeredAllocations(body, { now, fetcher }) {
   const entries = body.objects?.object;
-  if (!Array.isArray(entries) || entries.length === 0 || entries.length > 32) {
+  if (!Array.isArray(entries) || entries.length > 32) {
     throw new Error('Unexpected RIPE result count');
   }
   const prefixes = new Set();
   const excludedPrefixes = new Set();
+  const routeOrigins = {};
   for (const entry of entries) {
     const attrs = entry.attributes.attribute;
     const network = attrs.find(({ name }) => name === 'inetnum' || name === 'inet6num')?.value;
@@ -101,7 +122,7 @@ async function registeredAllocations(body) {
       throw new Error('RIPE allocation missing exact registrant');
     }
     const prefix = asCidr(network);
-    const rdap = await json(new URL('/ip/' + prefix, 'https://rdap.db.ripe.net'));
+    const rdap = await json(new URL('/ip/' + prefix, 'https://rdap.db.ripe.net'), { fetcher });
     const cidrs = rdap.cidr0_cidrs ?? [];
     if (cidrs.length !== 1 || !rdap.status?.includes('active') ||
         !rdap.entities?.some((entity) => entity.handle === registrant && entity.roles?.includes('registrant'))) {
@@ -109,7 +130,12 @@ async function registeredAllocations(body) {
     }
     const [cidr] = cidrs;
     const rdapPrefix = (cidr.v4prefix ?? cidr.v6prefix) + '/' + cidr.length;
-    if (rdapPrefix.toLowerCase() !== prefix.toLowerCase()) throw new Error('RDAP prefix mismatch');
+    const family = prefix.includes(':') ? 6 : 4;
+    const listed = parseCidr(prefix, family);
+    const confirmed = parseCidr(rdapPrefix, family);
+    if (!listed || !confirmed || listed.prefixLen !== confirmed.prefixLen || listed.network !== confirmed.network) {
+      throw new Error('RDAP prefix mismatch');
+    }
     prefixes.add(rdapPrefix);
     const descendantsUrl = new URL(ripeSearch);
     descendantsUrl.searchParams.delete('inverse-attribute');
@@ -117,7 +143,7 @@ async function registeredAllocations(body) {
     descendantsUrl.searchParams.append('flags', 'M');
     descendantsUrl.searchParams.set('type-filter', prefix.includes(':') ? 'inet6num' : 'inetnum');
     descendantsUrl.searchParams.set('query-string', prefix);
-    const descendants = (await json(descendantsUrl, true)).objects?.object;
+    const descendants = (await json(descendantsUrl, { allowNoRipeEntries: true, fetcher })).objects?.object;
     if (!Array.isArray(descendants) || descendants.length > 128) {
       throw new Error('Unexpected RIPE more-specific result count');
     }
@@ -126,21 +152,99 @@ async function registeredAllocations(body) {
       if (fields.some(({ name, value }) => name === 'org' && value === registrant)) continue;
       const range = fields.find(({ name }) => name === 'inetnum' || name === 'inet6num')?.value;
       if (!range) throw new Error('Missing RIPE child range');
-      excludedPrefixes.add(asCidr(range));
+      const childPrefix = parseCidr(asCidr(range), family);
+      if (!childPrefix || childPrefix.prefixLen <= confirmed.prefixLen ||
+          (childPrefix.network & confirmed.mask) !== confirmed.network) {
+        throw new Error('RIPE child range outside confirmed allocation');
+      }
+      excludedPrefixes.add(childPrefix.cidr);
+    }
+    // BGP is corroborating metadata. Only note an origin for the same exact
+    // prefix, and never use it to decide whether the registration is OpenAI.
+    try {
+      const routeUrl = new URL('https://stat.ripe.net/data/network-info/data.json');
+      routeUrl.searchParams.set('resource', rdapPrefix.split('/')[0]);
+      const { data } = await json(routeUrl, { fetcher });
+      const routed = parseCidr(data?.prefix, family);
+      if (routed?.network === confirmed.network && routed.prefixLen === confirmed.prefixLen &&
+          Array.isArray(data.asns) && data.asns.length <= 16 &&
+          data.asns.every((asn) => /^\d{1,10}$/.test(String(asn)))) {
+        routeOrigins[rdapPrefix] = [...new Set(data.asns.map(String))].sort();
+      }
+    } catch {
+      console.warn('RIPEstat route corroboration unavailable for ' + rdapPrefix);
     }
   }
-  // Bound stale attribution and keep the daily drift check stable within each month.
-  const date = new Date(now);
-  const validUntil = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 2, 1)).toISOString();
-  return { source: ripeSearch.href, registrant, validUntil,
-    prefixes: [...prefixes].sort(), excludedPrefixes: [...excludedPrefixes].sort() };
+  return {
+    source: ripeSearch.href,
+    registrant,
+    validUntil: freshnessDeadline(now, 8),
+    prefixes: [...prefixes].sort(),
+    excludedPrefixes: [...excludedPrefixes].sort(),
+    routeOrigins: Object.fromEntries(Object.entries(routeOrigins).sort()),
+  };
 }
 
-const [directoryBody, ripeBody] = await Promise.all([json(directory), json(ripeSearch)]);
-const keys = parseKeys(directoryBody);
-const allocations = await registeredAllocations(ripeBody);
-await Promise.all([
-  writeFile(new URL('../src/lib/chatgptCloudBrowserKeys.json', import.meta.url), JSON.stringify(keys, null, 2) + '\n'),
-  writeFile(new URL('../src/server/network/openAiAllocations.json', import.meta.url), JSON.stringify(allocations, null, 2) + '\n'),
-]);
-console.log('Validated ' + keys.keys.length + ' ChatGPT keys and ' + allocations.prefixes.length + ' RIPE allocations.');
+async function crawlerSnapshot({ fetcher }) {
+  const results = await Promise.all(crawlerIds.map(async (id) => {
+    const url = 'https://openai.com/' + (id === 'openai-adsbot' ? 'adsbot' : id) + '.json';
+    const body = await json(url, { fetcher });
+    const parsed = parseFeed(body);
+    if (!Array.isArray(body?.prefixes) || body.prefixes.length > 2048 || parsed.rejectedCount ||
+        parsed.prefixes.some(({ prefixLen, version }) => prefixLen < (version === 4 ? 8 : 16))) {
+      throw new Error('Invalid scoped OpenAI feed: ' + id);
+    }
+    return [id, [...new Set(parsed.prefixes.map(({ cidr }) => cidr))].sort()];
+  }));
+  return Object.fromEntries(results);
+}
+
+async function radarMetadata(token, fetcher) {
+  if (!token) throw new Error('Missing read-only OpenAI Radar token');
+  const { success, result } = await json(radarUrl, { token, fetcher });
+  const bot = result?.bot ?? result;
+  if (success !== true || bot?.slug !== 'chatgpt-agent' ||
+      typeof bot.operator !== 'string' || !/^openai(?:[ ,]+(?:inc\.?|llc))?$/i.test(bot.operator)) {
+    throw new Error('Unexpected Radar ChatGPT catalog entry');
+  }
+  const category = Array.isArray(bot.category) ? bot.category[0] : bot.category;
+  const fields = { name: bot.name, category, kind: bot.kind };
+  if (Object.values(fields).some((value) => typeof value !== 'string' ||
+      !value.trim() || value.length > 120 || /[\x00-\x1f\x7f]/.test(value))) {
+    throw new Error('Invalid Radar ChatGPT catalog metadata');
+  }
+  // Catalog values are informational. No catalog URL, UA pattern or key becomes a trust anchor.
+  return { source: radarUrl, slug: bot.slug, operator: 'OpenAI', ...fields };
+}
+
+async function replaceJson(file, value) {
+  const temporary = file + '.' + process.pid + '.tmp';
+  try {
+    await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function refreshEvidence({ root, now = Date.now(), radarToken, fetcher = fetch }) {
+  const [directoryBody, ripeBody, crawlerFeeds, metadata] = await Promise.all([
+    json(directory, { fetcher }),
+    json(ripeSearch, { allowNoRipeEntries: true, fetcher }),
+    crawlerSnapshot({ fetcher }),
+    radarToken ? radarMetadata(radarToken, fetcher) : null,
+  ]);
+  const keyEvidence = { ...parseKeys(directoryBody, now), radar: metadata };
+  const networkEvidence = { ...await registeredAllocations(ripeBody, { now, fetcher }), crawlerFeeds };
+  // Nothing is replaced before all required sources have passed validation.
+  await replaceJson(resolve(root, evidenceFiles[0]), keyEvidence);
+  await replaceJson(resolve(root, evidenceFiles[1]), networkEvidence);
+  console.log('Validated ' + keyEvidence.keys.length + ' ChatGPT keys and ' +
+    networkEvidence.prefixes.length + ' RIPE allocations.');
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const radarToken = process.env.OPENAI_RADAR_READ_TOKEN;
+  if (process.argv.includes('--require-radar') && !radarToken) throw new Error('Missing read-only OpenAI Radar token');
+  await refreshEvidence({ root: fileURLToPath(new URL('../', import.meta.url)), radarToken });
+}

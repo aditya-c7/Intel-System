@@ -1,123 +1,104 @@
-name: Sync Radar WBA signers (read-only drift check)
+name: Maintain ChatGPT recognition evidence
 
 on:
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      promote:
+        description: Promote validated evidence when production is enabled
+        type: boolean
+        default: false
 
-# Read-only by design: this job never commits, pushes, or deploys. Radar's
-# catalogue changes daily, so ordinary drift is ADVISORY, not a job failure:
-# the refreshed module is uploaded as an artifact and summarised for manual
-# review. A refresh error (bad token, unreachable API, etc.) still fails the job.
 permissions:
   contents: read
 
+concurrency:
+  group: intel-chatgpt-evidence
+  cancel-in-progress: false
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
 jobs:
-  sync:
-    name: Radar WBA signers drift check
+  validate:
+    name: Validate a candidate without production access
+    if: github.event_name == 'workflow_dispatch' && !inputs.promote
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HAS_CLOUDFLARE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: npm
       - run: npm ci
-
-      - name: Validate first-party ChatGPT and RIPE evidence
-        run: node scripts/refresh-openai-evidence.mjs
-
-      - name: Upload first-party evidence for review when it changes
-        id: openai-drift
+      - name: Refresh and validate
         run: |
-          if ! git diff --quiet -- src/lib/chatgptCloudBrowserKeys.json src/server/network/openAiAllocations.json; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo 'First-party ChatGPT/RIPE snapshots changed. Review the openai-evidence artifact before committing.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          node --import tsx scripts/refresh-openai-evidence.mjs
+          node --import tsx scripts/release-openai-evidence.mjs assert-evidence-only
+          node --import tsx --test scripts/check-openai-evidence.mjs
+          npm run lint
+          npm run test:web-bot-auth
+          npm run test:asn
+          npx --yes wrangler@4.161.0 versions upload --dry-run
 
-      - name: Save validated first-party evidence
-        if: steps.openai-drift.outputs.changed == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+  release:
+    name: Release validated ChatGPT evidence
+    if: >-
+      github.repository == 'aditya-c7/Intel-System' &&
+      github.ref == 'refs/heads/main' &&
+      vars.OPENAI_EVIDENCE_AUTODEPLOY == 'true' &&
+      (github.event_name == 'schedule' || inputs.promote)
+    environment: openai-evidence-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENAI_EVIDENCE_AUTODEPLOY: ${{ vars.OPENAI_EVIDENCE_AUTODEPLOY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          name: openai-evidence
-          path: |
-            src/lib/chatgptCloudBrowserKeys.json
-            src/server/network/openAiAllocations.json
-          if-no-files-found: error
-
-      - name: Refresh signers from Cloudflare Radar
-        if: env.HAS_CLOUDFLARE_TOKEN == 'true'
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Retrieve and validate official evidence
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: node scripts/build-radar-signers.mjs
-
-      - name: No Cloudflare token — skip refresh
-        if: env.HAS_CLOUDFLARE_TOKEN != 'true'
+          OPENAI_RADAR_READ_TOKEN: ${{ secrets.OPENAI_RADAR_READ_TOKEN }}
         run: |
-          echo "NOTICE: CLOUDFLARE_API_TOKEN is not configured for this repository."
-          echo "Skipping 'node scripts/build-radar-signers.mjs'; no refresh was attempted."
-          echo "src/lib/radarWbaSigners.ts is left untouched; the drift check below still runs."
-          {
-            echo '## Radar WBA signers: refresh skipped'
-            echo
-            echo '`CLOUDFLARE_API_TOKEN` is not configured, so `node scripts/build-radar-signers.mjs` was skipped.'
-            echo 'The committed `src/lib/radarWbaSigners.ts` was left untouched.'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Detect drift (advisory)
-        id: drift
-        # `git diff --exit-code` made every scheduled run red: the Radar catalogue changes
-        # daily, and even an identical signer set rewrites the generated-at timestamp.
-        # An update is a signal for a human, not a broken build. Generation failures still
-        # fail the job on their own, so only the "file changed" outcome is downgraded.
+          node --import tsx scripts/refresh-openai-evidence.mjs --require-radar
+          node --import tsx scripts/release-openai-evidence.mjs assert-evidence-only
+      - name: Compare active release
+        id: plan
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.OPENAI_WORKER_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.OPENAI_WORKER_DEPLOY_TOKEN }}
+        run: node --import tsx scripts/release-openai-evidence.mjs plan
+      - name: Verify changed evidence
+        if: steps.plan.outputs.changed == 'true'
         run: |
-          if git diff --quiet -- src/lib/radarWbaSigners.ts; then
-            echo "drifted=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "drifted=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Write drift summary
-        if: steps.drift.outputs.drifted == 'true'
+          node --import tsx --test scripts/check-openai-evidence.mjs
+          npm run lint
+          npm run test:web-bot-auth
+          npm run test:official-bot-feeds
+          npm run test:asn
+          npm run build:worker
+          npm run test:worker
+          npx --yes wrangler@4.161.0 versions upload --dry-run
+      - name: Stage and promote validated Worker
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.OPENAI_WORKER_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.OPENAI_WORKER_DEPLOY_TOKEN }}
+          OPENAI_PREVIOUS_DEPLOYMENT: ${{ steps.plan.outputs.previous }}
+          OPENAI_EXPECTED_RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: node --import tsx scripts/release-openai-evidence.mjs promote
+      - name: Report refresh or release failure
+        if: failure()
         run: |
-          # The snapshot is emitted as a single JSON.parse string (~600 KB on one line), so
-          # a full diff is ~1.2 MB and exceeds GITHUB_STEP_SUMMARY's 1024 KB cap. Summarise
-          # with --stat and a hard-capped excerpt; the complete refreshed file is the artifact.
-          git diff -- src/lib/radarWbaSigners.ts > "$RUNNER_TEMP/radar-drift.diff"
-          {
-            echo '## Radar WBA signers drift detected (advisory)'
-            echo
-            echo '`node scripts/build-radar-signers.mjs` changed `src/lib/radarWbaSigners.ts`.'
-            echo 'This workflow is read-only: nothing was committed, pushed, or deployed.'
-            echo 'Download the `radarWbaSigners.refreshed.ts` artifact, review it, and commit it manually.'
-            echo
-            echo '### Diff stat'
-            echo '```'
-            git diff --stat -- src/lib/radarWbaSigners.ts
-            echo '```'
-            echo
-            echo '### Diff excerpt (first 16 KB; full file in the artifact)'
-            echo '```diff'
-            head -c 16384 "$RUNNER_TEMP/radar-drift.diff"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Write no-drift summary
-        if: steps.drift.outputs.drifted == 'false'
-        run: |
-          {
-            echo '## Radar WBA signers: no drift'
-            echo
-            echo 'The refreshed `src/lib/radarWbaSigners.ts` matches the committed snapshot.'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload refreshed signers file
-        if: steps.drift.outputs.drifted == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: radarWbaSigners.refreshed.ts
-          path: src/lib/radarWbaSigners.ts
-          if-no-files-found: error
+          echo "::error::ChatGPT evidence maintenance failed. Review this run and Cloudflare deployment history before retrying."
+          echo 'ChatGPT evidence maintenance failed. See the failing step and Cloudflare deployment history.' >> "$GITHUB_STEP_SUMMARY"

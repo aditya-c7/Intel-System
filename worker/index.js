@@ -1084,6 +1084,8 @@ async function buildWbaCookie(request, verdict, env) {
     const ip = publicClientIp(request.headers.get('cf-connecting-ip'));
     if (!ip) return null;
     const [uaDigest, ipDigest] = await Promise.all([sha256Hex(ua), sha256Hex(ip)]);
+    const exp = Math.min(verdict.checkedAtMs + WBA_PAGE_ATTESTATION_TTL_MS, verdict.expiresAtMs);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return null;
     const payload = {
       op: verdict.verifiedOperator || '',
       agentId: verdict.verifiedAgentId || '',
@@ -1093,7 +1095,7 @@ async function buildWbaCookie(request, verdict, env) {
       signer: verdict.signerHost,
       keyId: verdict.keyId,
       checkedAtMs: verdict.checkedAtMs,
-      exp: verdict.checkedAtMs + WBA_PAGE_ATTESTATION_TTL_MS,
+      exp,
     };
     const part = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
     const signature = await hmacSha256Base64Url(secret, WBA_PAGE_ATTESTATION_CONTEXT + part);
@@ -1318,6 +1320,7 @@ async function computeEdgeVerdict(request) {
     signerHost: verification.signerHost ?? null,
     keyId: verification.keyId ?? null,
     checkedAtMs: verification.checkedAtMs ?? null,
+    expiresAtMs: verification.expiresAtMs ?? null,
     signatureStatus,
     evidence,
   };
